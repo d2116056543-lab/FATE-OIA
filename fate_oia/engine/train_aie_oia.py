@@ -613,6 +613,7 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int); parser.add_argument("--max-train-samples", type=int); parser.add_argument("--max-audit-samples", type=int)
     parser.add_argument("--max-calib-samples", type=int); parser.add_argument("--max-test-samples", type=int); parser.add_argument("--device", default="cuda")
     parser.add_argument("--resume"); parser.add_argument("--init-model-checkpoint")
+    parser.add_argument("--stop-after-epoch", type=int, help="Inclusive epoch boundary; preserves the full --epochs scheduler horizon")
     parser.add_argument("--use-mock-dino", action="store_true")
     args = parser.parse_args()
     cfg = load_config(args.config); cfg["counter_evidence"] = load_config("configs/aie_reason_counter_evidence.yaml"); output_dir = Path(args.output_dir); output_dir.mkdir(parents=True, exist_ok=True)
@@ -624,6 +625,9 @@ def main() -> None:
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
     if torch.cuda.is_available(): torch.cuda.manual_seed_all(seed)
     epochs = args.epochs or int(training["epochs"]); batch_size = args.batch_size or int(training["batch_size"])
+    if args.stop_after_epoch is not None:
+        if args.run_kind == "full" or not 0 <= args.stop_after_epoch < epochs:
+            raise ValueError("--stop-after-epoch requires pilot/smoke and an epoch within the schedule horizon")
     accumulation = args.gradient_accumulation_steps or int(training["gradient_accumulation_steps"])
     workers = args.num_workers if args.num_workers is not None else int(data_cfg["num_workers"])
     train_ds, test_ds = make_dataset(cfg, "train"), make_dataset(cfg, "test")
@@ -977,6 +981,8 @@ def main() -> None:
             prefix = "checkpoint_best_train_audit" if clean_selection else "checkpoint_best_test"
             torch.save(best_checkpoint, output_dir / f"{prefix}_{key}.pth")
         print(json.dumps(json_safe({"event": "aie_epoch", "epoch": epoch, **metrics})), flush=True)
+        if args.stop_after_epoch is not None and epoch >= args.stop_after_epoch:
+            break
     if args.run_kind == "full":
         final_checkpoint = None
         final_metrics = None
