@@ -256,5 +256,5 @@ def main():
     (a.out/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
     print(f"DONE {a.out}",flush=True)
 
-if __name__=="__main__": main()
-
+if __name__=="__main__":
+    main()
