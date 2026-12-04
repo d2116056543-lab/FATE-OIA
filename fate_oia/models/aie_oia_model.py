@@ -128,10 +128,14 @@ class AIEOIAModel(nn.Module):
             permutation = torch.arange(evidence["evidence_token"].shape[0], device=evidence["evidence_token"].device).roll(1)
             for key in ("evidence_token", "evidence_map", "reference_point", "sampling_offsets", "sampling_weights"):
                 evidence[key] = evidence[key][permutation]
+            if "local_contrast" in evidence:
+                evidence["local_contrast"] = evidence["local_contrast"][permutation]
         if wrong_action_evidence:
             # Rotate only the action axis; this diagnoses target-specific evidence use.
             for key in ("evidence_token", "evidence_map", "reference_point", "sampling_offsets", "sampling_weights"):
                 evidence[key] = evidence[key].roll(1, dims=1)
+            if "local_contrast" in evidence:
+                evidence["local_contrast"] = evidence["local_contrast"].roll(1, dims=1)
         contribution = self.action_contribution(
             evidence["evidence_token"], primary["action_logits_primary"], action_scale=action_scale
         )
@@ -159,6 +163,7 @@ class AIEOIAModel(nn.Module):
             primary["predicate_probs"],
             primary["reason_logits_primary"],
             reason_scale=reason_scale,
+            local_contrast=evidence.get("local_contrast"),
             action_prior_enabled=reason_action_prior_enabled,
             predicate_prior_enabled=reason_predicate_prior_enabled,
         )

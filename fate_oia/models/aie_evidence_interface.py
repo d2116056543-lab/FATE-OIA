@@ -57,6 +57,8 @@ class AIEEvidenceInterface(nn.Module):
         self.fusion_ffn = nn.Sequential(nn.Linear(dim, dim * 2), nn.GELU(), nn.Linear(dim * 2, dim))
         self.group_attention = nn.MultiheadAttention(dim, num_heads=4, batch_first=True)
         self.grid_hw = grid_hw
+        self.sequential_mode = "fixed"
+        self.route_control = "own"
 
     def _position_features(self, device: torch.device, dtype: torch.dtype) -> Tensor:
         h, w = self.grid_hw
@@ -155,7 +157,23 @@ class AIEEvidenceInterface(nn.Module):
         combined_score = visual_score + (strength[..., None] * predicate_log_prior if predicate_bias_enabled else 0.0)
         evidence_map = torch.softmax(combined_score, dim=-1)
         global_end = stamp()
-        local_out = self.deformable(probes, conditioned, evidence_map)
+        if self.sequential_mode == "fixed" or not local_reread_enabled:
+            local_out = self.deformable(probes, conditioned, evidence_map)
+        else:
+            split = self.probes_per_action // 2
+            if split == 0 or self.probes_per_action % 2:
+                raise ValueError("Sequential reads require paired probes.")
+            first = self.deformable(probes[:, :, :split], conditioned, evidence_map[:, :, :split])
+            read = first["local_token"]
+            if self.route_control == "swap":
+                read = read.roll(1, dims=2)
+            # Same per-probe offset and weight heads, same number of sampled values.
+            # Remove the per-image field mean so this signal carries local contrast.
+            context = conditioned.mean((1, 2))[:, None, None]
+            contrast = torch.nn.functional.layer_norm(read - context, (self.dim,))
+            second_query = self.probe_query_norm(probes[:, :, split:] + contrast)
+            second = self.deformable(second_query, conditioned, evidence_map[:, :, split:])
+            local_out = {key: torch.cat((first[key], second[key]), dim=2) for key in first}
         local_end = stamp()
         local = local_out["local_token"] if local_reread_enabled else torch.zeros_like(global_token)
         fused = global_token + local
@@ -182,4 +200,16 @@ class AIEEvidenceInterface(nn.Module):
         if profile:
             result["_profile_evidence_global_time"] = global_end - global_start
             result["_profile_evidence_local_time"] = local_end - global_end
+        if self.sequential_mode in {"witness", "offset_supervised", "direct_witness"} and local_reread_enabled:
+            witness = (local - conditioned.mean((1, 2))[:, None, None]).detach()
+            if self.sequential_mode == "offset_supervised" and self.training and torch.is_grad_enabled():
+                # Same forward value as witness. Only the second sampling grid receives
+                # this additional gradient. Its offset parameters are shared across reads.
+                replay = self.deformable(
+                    second_query.detach(), conditioned.detach(), evidence_map[:, :, split:].detach(),
+                    offset_grad_only=True,
+                )["local_token"]
+                gradient_path = torch.cat((torch.zeros_like(replay), replay - replay.detach()), dim=2)
+                witness = witness + gradient_path
+            result["local_contrast"] = witness
         return result

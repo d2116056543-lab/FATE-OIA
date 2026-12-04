@@ -160,6 +160,12 @@ def build_model(cfg: dict[str, Any], device: torch.device, use_mock_dino: bool =
         action_logit_norm_cap=float(cfg["training"]["action_logit_norm_cap"]),
         reason_kappa=float(reason["reason_kappa"]),
     )
+    mode = evidence.get("sequential_mode", "fixed")
+    if mode not in {"fixed", "sequential", "witness", "offset_supervised", "direct_witness"}:
+        raise ValueError(f"Unknown sequential_mode: {mode}")
+    model.action_evidence.sequential_mode = mode
+    if mode == "direct_witness":
+        model.reason_private.enable_direct_witness()
     return model.to(device)
 
 
@@ -621,8 +627,9 @@ def main() -> None:
     device = torch.device(args.device); torch.set_float32_matmul_precision("high")
     training, data_cfg = cfg["training"], cfg["data"]
     seed = int(data_cfg["split_seed"])
-    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
-    if torch.cuda.is_available(): torch.cuda.manual_seed_all(seed)
+    init_seed = int(training.get("init_seed", seed))
+    random.seed(init_seed); np.random.seed(init_seed); torch.manual_seed(init_seed)
+    if torch.cuda.is_available(): torch.cuda.manual_seed_all(init_seed)
     epochs = args.epochs or int(training["epochs"]); batch_size = args.batch_size or int(training["batch_size"])
     accumulation = args.gradient_accumulation_steps or int(training["gradient_accumulation_steps"])
     workers = args.num_workers if args.num_workers is not None else int(data_cfg["num_workers"])
@@ -740,6 +747,7 @@ def main() -> None:
         "checkpoint_selection_split": cfg["experiment"].get("best_selection_split", "test"),
         "test_metrics_used_for_checkpoint_selection": cfg["experiment"].get("best_selection_split") == "test",
         "external_task_checkpoint": args.init_model_checkpoint,
+        "init_seed": init_seed,
     }
     clean_selection = cfg["experiment"].get("best_selection_split") == "train_audit"
     if args.run_kind == "full" and bool(cfg["experiment"].get("publication_eligible", False)):

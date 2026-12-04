@@ -54,6 +54,10 @@ class AIEReasonRereader(nn.Module):
         positive, contradictory = grammar.reason_predicate_matrix(names)
         self.register_buffer("positive_predicate_mask", torch.tensor(positive, dtype=torch.float32), persistent=False)
         self.register_buffer("contradictory_predicate_mask", torch.tensor(contradictory, dtype=torch.float32), persistent=False)
+        self.register_parameter("witness_weight", None)
+
+    def enable_direct_witness(self) -> None:
+        self.witness_weight = nn.Parameter(self.layer_logits.new_zeros((self.reason_dim, self.dim)))
 
     def forward(
         self,
@@ -67,6 +71,7 @@ class AIEReasonRereader(nn.Module):
         reason_logits_primary: Tensor,
         *,
         reason_scale: float | Tensor = 1.0,
+        local_contrast: Tensor | None = None,
         action_prior_enabled: bool = True,
         predicate_prior_enabled: bool = True,
     ) -> dict[str, Tensor]:
@@ -117,8 +122,18 @@ class AIEReasonRereader(nn.Module):
         score = score + layer_mix[None, :, :, None].clamp_min(1e-8).log()
         attention = torch.softmax(score.flatten(2), dim=-1).view_as(score)
         private = sum(torch.einsum("brn,bnd->brd", attention[:, :, layer], layer_values[layer]) for layer in range(self.num_layers))
+        witness_logit = None
+        if local_contrast is not None:
+            # The evidence interface specifies which read, if any, can learn from reasons.
+            read = torch.einsum("brak,bakd->brd", gamma, local_contrast)
+            if self.witness_weight is None:
+                private = private + read
+            else:
+                witness_logit = torch.einsum("brd,rd->br", F.normalize(read.float(), dim=-1), self.witness_weight)
         private = private + self.private_attention(private, private, private, need_weights=False)[0]
         raw_delta = self.delta_head(private).squeeze(-1)
+        if witness_logit is not None:
+            raw_delta = raw_delta + witness_logit
         scale = torch.as_tensor(reason_scale, device=raw_delta.device, dtype=raw_delta.dtype)
         if scale.ndim == 1:
             if scale.shape[0] != self.reason_dim:

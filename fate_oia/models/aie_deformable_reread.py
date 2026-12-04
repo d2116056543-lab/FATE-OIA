@@ -31,7 +31,7 @@ class AIEDeformableReread(nn.Module):
         )
         return torch.stack((xx, yy), dim=-1).reshape(h * w, 2)
 
-    def forward(self, probes: Tensor, field: Tensor, evidence_map: Tensor) -> dict[str, Tensor]:
+    def forward(self, probes: Tensor, field: Tensor, evidence_map: Tensor, *, offset_grad_only: bool = False) -> dict[str, Tensor]:
         b, action_dim, probe_count, dim = probes.shape
         _, layers, patches, field_dim = field.shape
         if layers != self.num_layers or field_dim != dim:
@@ -47,6 +47,8 @@ class AIEDeformableReread(nn.Module):
             self.weight_head(probes).view(b, action_dim, probe_count, layers * self.points_per_layer),
             dim=-1,
         ).view(b, action_dim, probe_count, layers, self.points_per_layer)
+        if offset_grad_only:
+            weights = weights.detach()
         sample_xy = (reference[..., None, None, :] + offsets).clamp(0, 1)
         grid = sample_xy.mul(2).sub(1)
         sampled_layers = []
