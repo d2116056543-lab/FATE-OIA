@@ -25,7 +25,7 @@ def decode_action(logits, flip, d):
     bits = ((d["class_codes"][:, None] >> torch.arange(4)) & 1).float()
     return (p @ bits >= d["action_thresholds"]).numpy()
 
-def reread(model, out, refs, sa, sr, replace_first=False):
+def reread(model, out, refs, sa, sr, replace_first=False, replace_second=False):
     mod=model.action_evidence
     field=out["conditioned_patch_layers"]
     b,l,_,dim=field.shape
@@ -40,6 +40,8 @@ def reread(model, out, refs, sa, sr, replace_first=False):
     local=(torch.stack(values,dim=3)*out["sampling_weights"][...,None]).sum((3,4))
     if replace_first:
         local = torch.cat((local[:, :, :2].roll(1, 0), local[:, :, 2:]), 2)
+    if replace_second:
+        local = torch.cat((local[:, :, :2], local[:, :, :2]), 2)
     fused=out["global_token"]+local
     fused=mod.fusion_norm(fused+mod.fusion_ffn(fused))
     grouped=fused.reshape(b*4,4,dim)
