@@ -26,7 +26,7 @@ def bind_source(source, split_sha, seed, opt):
     if final['identity'] != manifest['identity'] or final['baseline']['tag'] != 'base_avg04_08':
         raise ValueError('Source selection or run identity changed')
     return dict(identity=manifest['identity'], base_sha=base_hash, decoder=final['baseline']['calibration'],
-                table_sha=file_sha256(source/'test/base_avg04_08.npz'))
+                table_tag=final['baseline']['tag'],table_sha=file_sha256(source/'test/base_avg04_08.npz'))
 
 
 def verify_replay(reference, trial, rows):

@@ -25,10 +25,11 @@ from fate_oia.engine.ci26_deploy import collect_calibration, device_copy, views
 from fate_oia.engine.ci26_eval import evaluate, save_table, NAMES
 from fate_oia.engine.ci26_losses import ORDER, activate, stage_loss
 from fate_oia.engine.ci26_replay import bind_source, verify_replay
+from fate_oia.engine.ci26_schedule import training_plan
 from fate_oia.models.ci26_repair import build_policy
 from fate_oia.engine import ci26_learn as repair_learn
 
-TESTS = ['tests/test_'+name+'.py' for name in ('ci26','ci26_repair','ci26_ceiling','ci26_gate_flow',
+TESTS = ['tests/test_'+name+'.py' for name in ('ci26','ci26_schedule','ci26_sparse','ci26_repair','ci26_ceiling','ci26_gate_flow',
          'ci26_anchor','ci26_increment','ci26_residual','ci26_reuse','ci26_opportunity','ci26_console',
          'ci26_conditional','ci26_semantics','ci26_reserve','aie_cf_fixture','aie_cf_pairs',
          'aie_numeric_gate','aie_joint_source','vetra_tta_combo_calibrator','aie_action_to_reason_firewall',
@@ -118,6 +119,8 @@ class Experiment:
         self.root = args.root.resolve()
         self.root.mkdir(parents=True,exist_ok=True)
         self.opt = opt = replay.load_config('configs/vetra_ci26.yaml')
+        self.plan = training_plan(opt, args.base_epochs)
+        self.plan['implicit_spatial'] = opt['implicit_spatial'] = args.implicit_spatial
         if args.repair:
             opt['repair'] = replay.load_config('configs/ci26_repair.yaml')
             if args.residual:
@@ -143,6 +146,7 @@ class Experiment:
         if not self.smoke:
             gate = json.loads(args.gate.read_bytes())
             if (not gate['passed'] or gate['source']!=self.source or gate['speed']!=file_sha256(args.speed)
+                    or gate.get('base_plan')!=self.plan
                     or gate['evidence']!=verify_preflight(Path(gate['root'])) or args.commit!=gate['commit']):
                 raise RuntimeError('Run preflight again on this exact source before full training')
         self.cfg,self.ds,self.test,self.splits,manifest = setup(opt)
@@ -152,7 +156,7 @@ class Experiment:
                                or gate.get('residual',False) != args.residual
                                or gate.get('reserve',False) != args.reserve):
             raise RuntimeError('Reference/repair mode differs from preflight')
-        self.identity = object_sha256([self.source,manifest,self.seed,self.smoke,self.batch,self.accum,
+        self.identity = object_sha256([self.source,manifest,self.seed,self.smoke,self.batch,self.accum,self.plan,
                                       file_sha256(args.speed),args.comparator,self.reference,args.repair,args.residual,args.reserve])
         self.comparator = args.comparator
         self.latest = self.root/'checkpoint_latest.pth'
@@ -178,7 +182,7 @@ class Experiment:
         test_ids = list(range(4*self.batch if self.smoke else len(self.test)))
         self.test_ld = loader(self.test,test_ids,self.cfg,self.batch,self.workers,self.seed,persistent=True)
         self.train_ld = OrderedImages(self.ds,self.cfg,self.batch,opt['workers'],self.seed)
-        self.end_epoch = 1 if self.smoke else max(opt['average_epochs'])
+        self.end_epoch = 1 if self.smoke else self.plan['epochs']
         self.steps_per_epoch = math.ceil(len(self.train_ids)/(self.batch*self.accum))
         self.total = self.steps_per_epoch*opt['horizon']
         self.speedsig = file_sha256(args.speed)
@@ -192,7 +196,8 @@ class Experiment:
                public_backbone=opt['public_sha256'],training_count=len(self.train_ids),test_count=len(test_ids),
                device=torch.cuda.get_device_name(),torch=str(torch.__version__),pid=os.getpid(),workers=self.workers,
                batch=self.batch,accum=self.accum,epochs=0 if self.reference else self.end_epoch,
-               scheduled_updates=0 if self.reference else self.total,
+               scheduled_updates=0 if self.reference else self.total,base_plan=self.plan,
+               actual_planned_updates=0 if self.reference else self.steps_per_epoch*self.end_epoch,
                updates_per_epoch=0 if self.reference else self.steps_per_epoch,internal_test_selected=True,publication_blind_test=False,
                reference_config=file_sha256(opt['base']),command=sys.argv,commit=args.commit))
         atomic(self.root/'split_manifest.json',manifest)
@@ -305,9 +310,9 @@ class Experiment:
             log(self.root,'epoch_seal',epoch=epoch,state=frozen_fingerprint(model),optimizer=digest_state(state['optimizer']),
                 rng=digest_state(state['rng']),rank_memory=digest_state(state['memory']),slots=state['slots'])
             best = self.test_base(model,'base_%02d'%epoch,best)
-            if epoch==self.end_epoch and not self.smoke:
+            if epoch==self.plan['window'][-1] and not self.smoke:
                 restore_task(model,avg)
-                best = self.test_base(model,'base_avg04_08',best)
+                best = self.test_base(model,self.plan['tag'],best)
                 restore_task(model,state['task'])
             restore_rng_state(state['rng'])
             epoch,offset = epoch+1,0
@@ -510,7 +515,7 @@ class Experiment:
                 score = evaluate(model,policy,dep,self.test_ld,self.root,tag+'_%02d'%epoch,
                                  probe=None if complete else (t,stage))
                 if self.reference:
-                    src = self.base_dir/'test/base_avg04_08.npz'
+                    src = self.base_dir/'test'/(self.reference['table_tag']+'.npz')
                     if file_sha256(src)!=self.reference['table_sha']:
                         raise ValueError('Reference table changed')
                     n = verify_replay(src,self.root/'test'/(score['tag']+'.npz'),len(self.test_ld.dataset))
@@ -539,6 +544,8 @@ def main():
     parser.add_argument('--seed-index',type=int,default=0,choices=(0,1,2))
     parser.add_argument('--commit',default='preflight')
     parser.add_argument('--comparator',action='store_true')
+    parser.add_argument('--base-epochs',type=int,help='Explicit full-data primary epochs, independent of averaging')
+    parser.add_argument('--implicit-spatial',action='store_true',help='Use the entmax support Jacobian in primary training')
     parser.add_argument('--repair',action='store_true')
     parser.add_argument('--residual',action='store_true',help='Train source-held-out residual writer on frozen addresses')
     parser.add_argument('--reserve',action='store_true',help='Corroborate first-read subthreshold evidence on disjoint supports')
@@ -546,6 +553,8 @@ def main():
     parser.add_argument('--smoke',action='store_true')
     parser.add_argument('--resume',action='store_true')
     args = parser.parse_args()
+    if args.reader_base and (args.base_epochs is not None or args.implicit_spatial):
+        parser.error('A frozen reader reference is not a new primary training run')
     if args.residual and not args.repair:
         parser.error('--residual requires --repair')
     if args.reserve and not args.residual:
@@ -567,7 +576,7 @@ def main():
             run.run()
             if args.smoke:
                 evidence = verify_preflight(args.root)
-                atomic(args.gate,dict(source=run.source,speed=run.speedsig,passed=True,identity=run.identity,
+                atomic(args.gate,dict(source=run.source,speed=run.speedsig,passed=True,identity=run.identity,base_plan=run.plan,
                                       reader_reference=run.reference,repair=args.repair,residual=args.residual,reserve=args.reserve,
                                       root=str(args.root.resolve()),evidence=evidence,commit=args.commit))
                 console('CI26_PREFLIGHT_PASS',args.commit,run.source)

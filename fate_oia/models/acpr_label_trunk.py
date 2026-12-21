@@ -37,7 +37,7 @@ class ACPRLabelTrunk(nn.Module):
         k = self.key_proj(patch).view(b, 1, n, d)
         v = self.value_proj(patch)
         score = (q * k).sum(-1) / (d ** 0.5)
-        attn = entmax15_bisect(score, dim=-1)
+        attn = getattr(self, 'spatial_distribution', entmax15_bisect)(score, dim=-1)
         label_nodes = torch.einsum("bln,bnd->bld", attn, v)
         label_nodes = label_nodes + self.label_self_attn(label_nodes, label_nodes, label_nodes, need_weights=False)[0]
         if predicate_tokens is not None:

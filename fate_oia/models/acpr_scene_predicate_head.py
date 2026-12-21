@@ -44,7 +44,7 @@ class ACPRScenePredicateHead(nn.Module):
                     prior = region_masks[region].to(score.device, score.dtype).clamp_min(1e-4)
                     score[:, j] = score[:, j] + prior.log().view(1, -1)
         tau = self.temperature.clamp(0.2, 5.0).view(1, -1, 1)
-        attn = entmax15_bisect(score / tau, dim=-1)
+        attn = getattr(self, 'spatial_distribution', entmax15_bisect)(score / tau, dim=-1)
         predicate_tokens = torch.einsum("bln,blnd->bld", attn, v)
         logits = self.logit_head(predicate_tokens).squeeze(-1)
         probs = torch.sigmoid(logits)

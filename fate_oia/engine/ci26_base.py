@@ -164,6 +164,9 @@ def make_base(cfg, opt):
         console(stream.getvalue().rstrip())
     if any(p.requires_grad for p in model.foundation.dino.parameters()):
         raise AssertionError('Backbone must be frozen')
+    if opt.get('implicit_spatial', False):
+        from fate_oia.models.ci26_sparse import bind_spatial
+        bind_spatial(model)
     if opt['sdpa']:
         for block in model.foundation.dino.backbone.blocks:
             block.attn.ci26_fast = True
