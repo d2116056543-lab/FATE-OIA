@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import io
 import json
 import math
 import os
@@ -42,21 +43,25 @@ def atomic(path, value):
     os.replace(tmp, path)
 
 
+def console(*args):
+    try:
+        print(*args, flush=True)
+    except OSError as exc:
+        if exc.errno not in (errno.EPIPE, errno.EINVAL, errno.EBADF):
+            raise
+        return exc.errno
+
+
 def log(root, event, **values):
     row = dict(time=time.time(), event=event, **values)
     text = json.dumps(json_safe(row), allow_nan=False, separators=(',', ':'))
     with (root / 'events.jsonl').open('a', encoding='utf8') as fp:
         fp.write(text+'\n')
     if event != 'cf':
-        try:
-            print(text, flush=True)
-        except OSError as exc:
-            # Windows OpenSSH can invalidate stdout during a client disconnect.
-            # The event above is already durable; never mask a file-write error.
-            if exc.errno not in (errno.EPIPE, errno.EINVAL, errno.EBADF):
-                raise
+        lost = console(text)
+        if lost is not None:
             with (root / 'events.jsonl').open('a', encoding='utf8') as fp:
-                fp.write(json.dumps(dict(time=time.time(),event='stdout_lost',errno=exc.errno))+'\n')
+                fp.write(json.dumps(dict(time=time.time(),event='stdout_lost',errno=lost))+'\n')
 
 
 def load(path):
@@ -151,7 +156,12 @@ def window_weights(sizes,reference_batch):
 
 
 def make_base(cfg, opt):
-    model = replay.build_model(cfg, torch.device('cuda'))
+    # A loader inside the original backbone prints directly to a possibly lost SSH
+    # console. Catch only stdout delivery errors, never exceptions from the loader.
+    with contextlib.redirect_stdout(io.StringIO()) as stream:
+        model = replay.build_model(cfg, torch.device('cuda'))
+    if stream.tell():
+        console(stream.getvalue().rstrip())
     if any(p.requires_grad for p in model.foundation.dino.parameters()):
         raise AssertionError('Backbone must be frozen')
     if opt['sdpa']:

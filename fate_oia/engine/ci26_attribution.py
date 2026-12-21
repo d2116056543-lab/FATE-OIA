@@ -75,10 +75,10 @@ def content_control(policy, s, st, ref, path, mode):
 
 
 @torch.no_grad()
-def collect(deployed, images):
+def collect(deployed, images, *, scene=None):
     model,policy,dep = deployed
     ref = dep['ref']
-    s = views(model,{'image':images},dep,True)
+    s = views(model,{'image':images},dep,True) if scene is None else scene
     st = start(s)
     last,(a,b) = policy(s,ref)
     first = a['after']

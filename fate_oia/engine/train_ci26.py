@@ -17,7 +17,7 @@ from pathlib import Path
 
 import torch
 import numpy as np
-from fate_oia.engine.ci26_base import (BaseStep, OrderedImages, seed_all, loader, make_base, replay, move, truth, task_state,
+from fate_oia.engine.ci26_base import (BaseStep, OrderedImages, seed_all, loader, make_base, replay, move, truth, task_state, console,
     restore_task, update_average, load, atomic, log, prefix, digest_state, capture_rng_state, restore_rng_state,
     file_sha256, object_sha256)
 from fate_oia.engine.ci26_bench import setup
@@ -29,7 +29,8 @@ from fate_oia.models.ci26_repair import build_policy
 from fate_oia.engine import ci26_learn as repair_learn
 
 TESTS = ['tests/test_'+name+'.py' for name in ('ci26','ci26_repair','ci26_ceiling','ci26_gate_flow',
-         'ci26_anchor','ci26_increment','ci26_residual','aie_cf_fixture','aie_cf_pairs',
+         'ci26_anchor','ci26_increment','ci26_residual','ci26_reuse','ci26_opportunity','ci26_console',
+         'ci26_conditional','ci26_semantics','aie_cf_fixture','aie_cf_pairs',
          'aie_numeric_gate','aie_joint_source','vetra_tta_combo_calibrator','aie_action_to_reason_firewall',
          'aie_test_forward_rgb_only','aie_dino_frozen','aie_counterfactual_no_dino_rerun',
          'aie_deformable_reread','aie_foundation_equivalence','aie_accumulation_tail_flush',
@@ -39,7 +40,7 @@ TESTS = ['tests/test_'+name+'.py' for name in ('ci26','ci26_repair','ci26_ceilin
 def verify_tests(root):
     args = [sys.executable,'-B','-m','pytest','-q','--tb=short','-p','no:cacheprovider',*TESTS]
     proc = subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
-    print(proc.stdout,flush=True)
+    console(proc.stdout)
     proc.check_returncode()
     atomic(root/'tests.json',dict(command=args,result=proc.stdout,exit_code=proc.returncode))
 
@@ -557,7 +558,7 @@ def main():
                 atomic(args.gate,dict(source=run.source,speed=run.speedsig,passed=True,identity=run.identity,
                                       reader_reference=run.reference,repair=args.repair,residual=args.residual,
                                       root=str(args.root.resolve()),evidence=evidence,commit=args.commit))
-                print('CI26_PREFLIGHT_PASS',args.commit,run.source,flush=True)
+                console('CI26_PREFLIGHT_PASS',args.commit,run.source)
         except BaseException:
             if not (args.root/'COMPLETE.json').exists():
                 atomic(args.root/('failure_%d.json'%time.time_ns()),dict(time=time.time(),trace=traceback.format_exc()))

@@ -9,6 +9,7 @@ from torch.nn import functional as F
 from .ci26_policy import (ActivePolicy, Proposal, Nominate, choose, expand, take, mlp,
                           margin, gain_terms, utility, reduce_gain, innovation, rank)
 from .ci26_scene import WIDTH, KEYS, DETAIL, HIST, refine
+from .ci26_semantics import bind_reader, orient
 
 
 def valid_channels(op,width,mode='live'):
@@ -96,7 +97,7 @@ class ContextNomination(Nominate):
         partner = scores.masked_fill(~reader.links,-torch.inf).argmax(-1)
         label = torch.arange(25,device=device).expand(n,-1)
         action = torch.where(label<4,label,partner).clamp_max(3)
-        geom = common+take(diff,action)
+        geom = orient(reader,common+take(diff,action))
         predicate = torch.einsum('jsp,bpk->bjsk',reader.priors,s['prior'])
         predicate = predicate/reader.priors.sum(-1).clamp_min(1)[None,:,:,None]
         def relative(x):
@@ -217,6 +218,8 @@ class ConditionalReader(ActivePolicy):
     def __init__(self,names,cfg,opt):
         super().__init__(names,cfg,opt)
         self.repair = opt['repair']
+        if self.repair.get('semantic_arm'):
+            bind_reader(self.reader,self.repair['semantic_arm'])
         self.taskwise = self.repair.get('taskwise',False)
         self.reader.wide = self.repair.get('full_layer',False)
         for t,step in enumerate(self.steps):
