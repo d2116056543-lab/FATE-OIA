@@ -339,7 +339,11 @@ class ActivePolicy(nn.Module):
         risk = self.steps[t].approval
         if mode=='state_only':
             risk = risk.shadow
-        pi = risk.after(s,st,ins,obs).sigmoid()
+        if mode=='blind_approval':
+            # Diagnostic: preserve the actual proposals and grants, remove the assessor's update only.
+            pi = risk.before(s,st).sigmoid()[:,None].expand_as(obs['proposal'])
+        else:
+            pi = risk.after(s,st,ins,obs).sigmoid()
         b = (st['p']>=s['tau']).long()
         b0 = (s['p0']>=s['tau']).float()
         ix = torch.arange(25,device=b.device)

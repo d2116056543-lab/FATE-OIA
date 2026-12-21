@@ -22,6 +22,91 @@ def score(y,base,pred):
                 **{k:result[k] for k in NAMES})
 
 
+def approval_audit(data,cut):
+    y = data['y']
+    base = data['orig']>=cut
+    first = data['first']>=cut
+    blind = data['first_blind']>=cut
+    cross = data['paid_cross']
+    a,b = first!=base,blind!=base
+    if ((a|b)&~cross).any():
+        raise ValueError('Control changed an unreachable first-read bit')
+    result = dict(factual=score(y,base,first),prior_only=score(y,base,blind),change_due_to_update=score(y,blind,first))
+    for name,mask in [('offered',cross),('both_accept',a&b),('added_by_update',a&~b),
+                      ('vetoed_by_update',~a&b),('neither_accepts',cross&~a&~b)]:
+        result[name] = dict(would_correct=counts(mask&(base!=y)),would_harm=counts(mask&(base==y)))
+    for task,sl in [('action',slice(4)),('reason',slice(4,25))]:
+        m = cross[:,sl]
+        delta = (data['risk'][:,sl]-y[:,sl])**2-(data['paid_posterior'][:,sl]-y[:,sl])**2
+        result[task+'_brier_gain_on_offers'] = float(delta[m].mean()) if m.any() else None
+    return result
+
+
+def paid_assessment(policy,s,st,ref,a):
+    original = a['decision']
+    blind = policy.approve(s,st,0,a['ins'],a['obs'],ref,mode='blind_approval')
+    offered = a['obs']['proposal'][:,0]
+    cross = ((st['z']+offered).sigmoid()>=s['tau'])!=(st['p']>=s['tau'])
+    supported = original['risk_support'] & a['ins']['permission'][:,0] & a['obs']['active']
+    if not torch.equal(blind['risk_support'],original['risk_support']):
+        raise AssertionError('Changed approval support')
+    return dict(first_blind=blind['p'][:,0],paid_cross=cross&supported&(offered!=0),
+                paid_posterior=original['pi'][:,0])
+
+
+def reserve_paths(policy,s,ref,a,b):
+    # Pick a second instruction without seeing the response. Execution may still use the
+    # actual first observation of this image. This separates planning from accumulation.
+    st = a['after']
+    funded = b['obs']['active'][:,0]
+    plan = dict(start(s),spent=st['spent'],used=st['used'],op=st['op'])
+    ins,_,_ = policy.select(s,plan,1,ref,force=funded)
+    ins = policy.rebind(s,st,1,ins)
+    if (funded&~ins['legal'][:,0]).any():
+        raise ValueError('Unpayable preplanned observation')
+    ready,_ = policy.perform(s,st,1,ins,funded,ref)
+    off,_ = policy.perform(s,st,1,ins,funded,ref,mode='no_reserve')
+    if not torch.equal(ready['spent'],b['after']['spent']) or not torch.equal(ready['spent'],off['spent']):
+        raise ValueError('Read budget mismatch')
+    held = st['reserve']!=0
+    carried = held & funded[:,None]
+    planned = carried & b['price']['planned_permission']
+    granted = planned & b['ins']['permission'][:,0]
+    disjoint = granted & (b['ins']['overlap']==0)
+    if not torch.equal(disjoint, (b['obs']['credit'][:,0]!=0)&funded[:,None]):
+        raise AssertionError('Reserve eligibility has an unobserved filter')
+    used = b['obs']['used_credit'][:,0]!=0
+    def cross(d):
+        return ((st['z']+d[:,0]).sigmoid()>=s['tau'])!=(st['p']>=s['tau'])
+    extra = used & cross(b['obs']['proposal']) & ~cross(b['obs']['standalone'])
+    return dict(preplanned_keep=ready['p'],preplanned_off=off['p'],held_paid=carried,held_planned=planned,
+                held_granted=granted,extra_cross=extra,extra_approved=extra&b['decision']['approved'][:,0],
+                held_committed=held&a['price']['commit_one'][:,None])
+
+
+def reserve_report(data,tau):
+    if not np.array_equal(data['ctrl_preplanned'],data['preplanned_off']):
+        raise ValueError('Independent preplanned replays disagree')
+    y = data['y']
+    wrong = (data['orig']>=tau)!=y
+    funnel = {}
+    previous = None
+    for name in ('held','held_paid','held_planned','held_granted','eligible_credit',
+                 'used_credit','extra_cross','extra_approved'):
+        m = data[name]
+        if previous is not None and (m&~previous).any():
+            raise ValueError('Non-nested eligibility: '+name)
+        funnel[name] = dict(bits=counts(m),wrong=counts(m&wrong),images=int(m.any(1).sum()))
+        previous = m
+    def delta(left,right):
+        return score(y,data[right]>=tau,data[left]>=tau)
+    return dict(funnel=funnel,held_on_one_commit=counts(data['held_committed']),
+                feedback_with_reserve=delta('live','preplanned_keep'),
+                feedback_without_reserve=delta('no_reserve','preplanned_off'),
+                reserve_on_preplanned=delta('preplanned_keep','preplanned_off'),
+                reserve_on_live=delta('live','no_reserve'))
+
+
 @torch.no_grad()
 def batch_stats(deployed,images,*,scene=None):
     model,policy,dep = deployed
@@ -47,6 +132,9 @@ def batch_stats(deployed,images,*,scene=None):
         menu_granted=allowed['approved'].any(1),selected=selected,committed=a['price']['commit_one'],
         proposed=a['obs']['proposal'][:,0],first_approved=a['decision']['approved'][:,0],
         second_approved=b['decision']['approved'][:,0],rollback=b['decision']['undo'][:,0])
+    rows.update(paid_assessment(policy,s,st,ref,a))
+    if getattr(policy,'reserve',False):
+        rows.update(reserve_paths(policy,s,ref,a,b))
     def lock_first(s2,state,t,ins,on,price):
         return (a['ins'],a['obs']['active'][:,0],None) if not t else (ins,on,None)
     def lock_both(s2,state,t,ins,on,price):
@@ -109,10 +197,14 @@ def run(trial,source,dest,*,combined=False,previous=None):
                         raise ValueError('Two audit paths disagree: '+k)
                 row.update(detail)
                 if old is not None:
-                    prev,_ = old(scene,deployed[2]['ref'])
+                    prev,previous_path = old(scene,deployed[2]['ref'])
                     row['previous'] = prev['p'].cpu().numpy()
                     row['previous_reads'] = prev['spent'].cpu().numpy()
-                    del prev,_
+                    a = previous_path[0]
+                    assessment = paid_assessment(old,scene,start(scene),deployed[2]['ref'],a)
+                    assessment.update(first=a['after']['p'],risk=a['price']['pre_risk'])
+                    row.update({'prior_trial_'+k:v.cpu().numpy() for k,v in assessment.items()})
+                    del prev,previous_path,a,assessment
                 del scene,detail
         else:
             row = batch_stats(deployed,cpu['image'].cuda())
@@ -135,6 +227,7 @@ def run(trial,source,dest,*,combined=False,previous=None):
     result = dict(rows=len(y),replayed=n,smoke=manifest['smoke'],source=manifest['reader_reference'],
                   model=file_sha256(trial/'deployment.pth'),read_hist=np.bincount(data['spent'],minlength=3).tolist(),
                   committed=int(data['committed'].sum()),rollback=int(data['rollback'].sum()),metrics={},coverage={})
+    result['assessment'] = approval_audit(data,tau)
     if combined:
         from fate_oia.engine.ci26_attribution import report
         from fate_oia.engine.ci26_eval import paired
@@ -144,6 +237,9 @@ def run(trial,source,dest,*,combined=False,previous=None):
         modes = ['live','orig','first','myopic','displaced','unconditional','block_center','compressed',
                  'ctrl_preplanned','ctrl_wrong_feedback','ctrl_state_only','ctrl_wrong_sign']
         modes.extend(k for k in ('no_reserve','no_reserve_free') if k in data)
+        if 'preplanned_keep' in data:
+            result['reserve_paths'] = reserve_report(data,tau)
+            modes.append('preplanned_keep')
         if old is not None:
             with np.load(previous/'test/audit_best.npz',allow_pickle=False) as d:
                 k = len(d['names'])
@@ -152,9 +248,14 @@ def run(trial,source,dest,*,combined=False,previous=None):
             modes.append('previous')
             result['previous'] = dict(model=file_sha256(previous/'deployment.pth'),replayed=k,
                 score=score(y,base,data['previous']>=tau),reads=int(data['previous_reads'].sum()))
+            before = {k[len('prior_trial_'):]:v for k,v in data.items() if k.startswith('prior_trial_')}
+            result['previous']['assessment'] = approval_audit(dict(before,y=y,orig=data['orig']),tau)
+            result['previous']['first_probability_differences'] = int((data['first']!=before['first']).sum())
         groups = [prefix(f) for f in seen]
         result['prefix_count'] = len(set(groups))
         result['paired_live_minus_control'] = paired(y,{k:data[k]>=tau for k in modes},groups,5000,24251)
+        result['first_assessment_interval'] = paired(y,dict(live=data['first']>=tau,
+            prior_only=data['first_blind']>=tau),groups,5000,24251)
     for k in ['orig','v8','first','live']+[name for name in data if name.startswith('ctrl_')]:
         row = score(y,base,data[k]>=tau)
         row['different_bits_from_live'] = counts((data[k]>=tau)!=(data['live']>=tau))
