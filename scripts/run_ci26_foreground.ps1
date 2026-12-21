@@ -3,7 +3,7 @@ param(
     [string]$Python='E:/Anaconda/envs/sbw39/python.exe',
     [string]$Root='D:/FATE_CI26',
     [string]$RunName='full16082',
-    [string]$Version='v7',
+    [string]$Version='v8',
     [switch]$Benchmark,
     [switch]$Preflight,
     [switch]$Resume

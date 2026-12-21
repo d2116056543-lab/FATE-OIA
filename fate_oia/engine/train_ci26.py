@@ -217,20 +217,20 @@ class Experiment:
                     restored = get_best(self.root,self.latest,self.identity)
                     independent.restore(restored['training'])
                     compare = independent.update(batches,schedule_step,horizon,force_cf=True)
-                    expected = task_state(replica)
+                    replay_weights = task_state(replica)
                     expected_rng = digest_state(capture_rng_state())
                     restore_rng_state(restored['training']['rng'])
                     del replica,independent,restored
                 info = step.update(batches,schedule_step,horizon,force_cf=self.smoke)
                 if self.smoke and update==1:
                     actual = task_state(model)
-                    max_error = max(float((actual[k].float()-v.float()).abs().max()) for k,v in expected.items() if v.numel())
+                    max_error = max(float((actual[k].float()-v.float()).abs().max()) for k,v in replay_weights.items() if v.numel())
                     if (max_error>1.e-4 or abs(info['loss']-compare['loss'])>1.e-5 or not info['cf_cases']
                             or info['schedule']['cf']<=0 or expected_rng!=digest_state(capture_rng_state())):
                         raise AssertionError(('Next update replay or active CF failed',max_error,info['schedule'],
                                               len(info['cf_cases']),info['loss']-compare['loss']))
                     log(self.root,'resume_next_step',max_error=max_error,cf=info['schedule']['cf'],loss=info['loss'])
-                    del expected,actual
+                    del replay_weights,actual
                 if not math.isfinite(info['loss']):
                     raise FloatingPointError('Nonfinite loss')
                 update += 1
