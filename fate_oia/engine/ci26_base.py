@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import math
@@ -47,7 +48,15 @@ def log(root, event, **values):
     with (root / 'events.jsonl').open('a', encoding='utf8') as fp:
         fp.write(text+'\n')
     if event != 'cf':
-        print(text, flush=True)
+        try:
+            print(text, flush=True)
+        except OSError as exc:
+            # Windows OpenSSH can invalidate stdout during a client disconnect.
+            # The event above is already durable; never mask a file-write error.
+            if exc.errno not in (errno.EPIPE, errno.EINVAL, errno.EBADF):
+                raise
+            with (root / 'events.jsonl').open('a', encoding='utf8') as fp:
+                fp.write(json.dumps(dict(time=time.time(),event='stdout_lost',errno=exc.errno))+'\n')
 
 
 def load(path):
@@ -99,12 +108,16 @@ def split_data(ds, test, options):
         raise ValueError('Duplicate or missing rows')
     if len(set(train_names)) != len(train_names) or len(set(test_names)) != len(test_names):
         raise ValueError('Duplicate sample names')
+    # Auxiliary roles remain disjoint from each other, not from Replay's full train pass.
+    splits['base_only'] = splits.pop('B')
+    splits['B'] = list(range(len(ds)))
     rows = {}
     for key, ix in splits.items():
         positives = np.array([ds.samples[i].action+ds.samples[i].reason for i in ix]).sum(0).astype(int)
         rows[key] = dict(names=[train_names[i] for i in ix], count=len(ix), positives=positives.tolist(),
                          missing_sides=np.where((positives==0)|(positives==len(ix)))[0].tolist())
-    return splits, dict(train=rows, test_count=len(test), test_names_hash=object_sha256(test_names),
+    return splits, dict(train=rows, base_scope='official_train_all', auxiliary_roles_overlap_base=True,
+                        test_count=len(test), test_names_hash=object_sha256(test_names),
                         official_prefix_overlap=len(set(grouped) & set(map(prefix, test_names))),
                         selection='test', independent_test=False)
 

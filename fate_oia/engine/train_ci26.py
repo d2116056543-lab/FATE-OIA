@@ -44,9 +44,13 @@ def verify_tests(root):
 def verify_preflight(root):
     events = [json.loads(s) for s in (root/'events.jsonl').read_text(encoding='utf8').splitlines()]
     observed = {x['event'] for x in events}
-    required = {'resume_verified','zero_verified','forced_controls','complete','replayed_deployment','resume_next_step'}
+    required = {'resume_verified','zero_verified','forced_controls','complete','replayed_deployment','resume_next_step',
+                'coverage_verified'}
     if not required.issubset(observed):
         raise AssertionError(required-observed)
+    base = json.loads((root/'split_manifest.json').read_bytes())['train']['B']
+    if len(set(base['names']))!=16082 or base['count']!=16082:
+        raise AssertionError('Preflight did not verify the full 16082-image base split')
     for t,name in ORDER:
         tag = 'read%d_%s'%(t+1,name)
         grad = json.loads((root/'gradients'/(tag+'_01.json')).read_bytes())
@@ -59,7 +63,7 @@ def verify_preflight(root):
     endpoints = [x for x in events if x['event']=='test' and x['endpoint']=='complete']
     if not endpoints or sum(endpoints[-1]['read_hist'][1:])==0:
         raise AssertionError('Free policy did not buy a real observation')
-    return {k:file_sha256(root/k) for k in ('tests.json','COMPLETE.json','events.jsonl','deployment.pth')}
+    return {k:file_sha256(root/k) for k in ('tests.json','COMPLETE.json','events.jsonl','deployment.pth','split_manifest.json')}
 
 
 def source_id():
@@ -79,6 +83,13 @@ def shuffled(ids,seed):
     ordered = list(ids)
     random.Random(seed).shuffle(ordered)
     return ordered
+
+
+def check_batch_names(batches, expected, offset):
+    actual = [name for batch in batches for name in batch['file_name']]
+    if not actual or actual != expected[offset:offset+len(actual)]:
+        raise RuntimeError('Training image order or membership mismatch at offset %d'%offset)
+    return len(actual)
 
 
 def frozen_fingerprint(model):
@@ -127,11 +138,10 @@ class Experiment:
         if (self.root/'COMPLETE.json').exists():
             raise RuntimeError('Completed run is immutable')
         self.train_ids = self.splits['B'][:]
-        if args.comparator:
-            for key in ('proposal','approval','route'):
-                self.train_ids += self.splits[key]
+        if self.train_ids != list(range(16082)) or len(self.train_ids)!=len(self.ds):
+            raise RuntimeError('Base training must cover the full official train split exactly once')
         if self.smoke:
-            self.train_ids = shuffled(self.train_ids,self.seed)[:600]
+            self.train_ids = shuffled(self.splits['base_only'],self.seed)[:600]
             for name,n in (('proposal',450),('approval',450),('route',600),('C',450)):
                 self.splits[name] = shuffled(self.splits[name],self.seed)[:n]
             opt['bootstrap_reps']=32
@@ -145,6 +155,9 @@ class Experiment:
         self.sources = {k:i for i,k in enumerate(sorted(set(prefix(r.file_name) for r in self.ds.samples)))}
         atomic(prior,dict(identity=self.identity,source=self.source,config=opt,split_sha=object_sha256(manifest),
                seed=self.seed,smoke=self.smoke,task_init='random',feature_cache=False,comparator=args.comparator,
+               base_scope='smoke_subset' if self.smoke else 'official_train_all',
+               calibration_excluded_from_training=self.smoke,base_names_hash=object_sha256(
+                   [self.ds.samples[i].file_name for i in self.train_ids]),
                public_backbone=opt['public_sha256'],training_count=len(self.train_ids),test_count=len(test_ids),
                device=torch.cuda.get_device_name(),torch=str(torch.__version__),pid=os.getpid(),workers=self.workers,
                batch=self.batch,accum=self.accum,epochs=self.end_epoch,scheduled_updates=self.total,
@@ -182,14 +195,19 @@ class Experiment:
             log(self.root,'random_start',full_state=frozen_fingerprint(model),rng=digest_state(capture_rng_state()))
         while epoch<=self.end_epoch:
             indices = shuffled(self.train_ids,self.seed+epoch)
+            expected = [self.ds.samples[i].file_name for i in indices]
+            if len(set(expected))!=len(self.train_ids) or not 0<=offset<=len(indices):
+                raise RuntimeError('Repeated image or invalid checkpoint position')
             order_hash = object_sha256(indices)
             stream = iter(self.train_ld.order(indices[offset:]))
-            log(self.root,'base_epoch',epoch=epoch,order=order_hash,offset=offset)
+            log(self.root,'base_epoch',epoch=epoch,order=order_hash,offset=offset,planned=len(expected),
+                names_hash=object_sha256(expected))
             last = time.perf_counter()
             while offset<len(indices):
                 batches = list(itertools.islice(stream,self.accum))
                 if not batches:
                     raise RuntimeError('Truncated loader')
+                batch_count = check_batch_names(batches,expected,offset)
                 horizon = self.steps_per_epoch if self.smoke else self.total
                 # In preflight, visit an active CF point at the restart check, even on a longer smoke run.
                 schedule_step = max(update,math.ceil(horizon*cfg['counterfactual']['full_ratio'])) if self.smoke and update else update
@@ -216,7 +234,7 @@ class Experiment:
                 if not math.isfinite(info['loss']):
                     raise FloatingPointError('Nonfinite loss')
                 update += 1
-                offset += sum(len(x['file_name']) for x in batches)
+                offset += batch_count
                 end = time.perf_counter()
                 cases = info.pop('cf_cases')
                 attempts = info.pop('cf_attempts')
@@ -241,6 +259,10 @@ class Experiment:
                         del replica,independent,restored
                     del saved
                 last = end
+            if offset!=len(expected) or update!=epoch*self.steps_per_epoch or next(stream,None) is not None:
+                raise RuntimeError('Incomplete or duplicated base training pass')
+            log(self.root,'coverage_verified',epoch=epoch,images=offset,unique=len(set(expected)),
+                updates=self.steps_per_epoch,names_hash=object_sha256(expected))
             if self.smoke or epoch in opt['average_epochs']:
                 update_average(avg,model,1 if self.smoke else opt['average_epochs'].index(epoch)+1)
             state = step.snapshot()

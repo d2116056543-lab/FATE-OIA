@@ -8,6 +8,53 @@ from fate_oia.models.ci26_policy import ActivePolicy, gain_terms, innovation, st
 from fate_oia.models.ci26_scene import footprint
 
 
+def test_full_train_once_including_auxiliary_roles_and_tail():
+    from types import SimpleNamespace
+    from fate_oia.engine.ci26_base import split_data, window_weights
+    from fate_oia.engine.train_ci26 import check_batch_names, shuffled
+
+    class Images:
+        def __init__(self, count, prefix):
+            self.samples = [SimpleNamespace(file_name='%s%d_%d.jpg'%(prefix,i//2,i%2),
+                            action=[0]*4, reason=[0]*21) for i in range(count)]
+
+        def __len__(self):
+            return len(self.samples)
+
+    opt = yaml.safe_load(Path('configs/vetra_ci26.yaml').read_text(encoding='utf8'))
+    ds, test = Images(16082,'train'), Images(4572,'test')
+    splits, manifest = split_data(ds,test,opt)
+    assert sorted(i for role,ids in splits.items() if role!='B' for i in ids)==splits['B']==list(range(16082))
+    assert manifest['train']['B']['count']==16082
+    names = [ds.samples[i].file_name for i in shuffled(splits['B'],20260807)]
+    assert len(set(names))==16082
+    sizes = [check_batch_names([{'file_name':names[k:k+15]} for k in range(i,min(i+30,len(names)),15)],names,i)
+             for i in range(0,len(names),30)]
+    assert sizes==[30]*536+[2] and window_weights([2],6)==([1.],1.)
+    with pytest.raises(RuntimeError,match='membership'):
+        check_batch_names([{'file_name':[names[0],names[0]]}],names,0)
+    test.samples[0].file_name = names[0]
+    with pytest.raises(ValueError,match='Duplicate'):
+        split_data(ds,test,opt)
+
+
+def test_terminal_loss_keeps_training_events(tmp_path,monkeypatch):
+    import errno
+    import json
+    from fate_oia.engine.ci26_base import log
+
+    def broken(*args,**kwargs):
+        raise OSError(errno.EINVAL,'invalid terminal')
+
+    with monkeypatch.context() as patch:
+        patch.setattr('builtins.print',broken)
+        log(tmp_path,'base_update',update=840)
+    rows = [json.loads(line) for line in (tmp_path/'events.jsonl').read_text().splitlines()]
+    assert rows[0]['update']==840 and rows[1]['event']=='stdout_lost'
+    with pytest.raises(FileNotFoundError):
+        log(tmp_path/'missing','base_update')
+
+
 def fixture(n=6):
     torch.manual_seed(26)
     torch.set_num_threads(2)

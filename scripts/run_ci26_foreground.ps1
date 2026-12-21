@@ -2,8 +2,8 @@ param(
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{40}$')][string]$Commit,
     [string]$Python='E:/Anaconda/envs/sbw39/python.exe',
     [string]$Root='D:/FATE_CI26',
-    [string]$RunName='full26',
-    [string]$Version='v6',
+    [string]$RunName='full16082',
+    [string]$Version='v7',
     [switch]$Benchmark,
     [switch]$Preflight,
     [switch]$Resume
