@@ -13,6 +13,17 @@ ORDER = ((0,'predict'),(0,'proposal'),(0,'approval'),(0,'warm'),
          (1,'predict'),(1,'proposal'),(1,'approval'),(1,'route'),(0,'route'))
 
 
+def order(opt):
+    if not opt['repair'].get('residual'):
+        return ORDER
+    return tuple((t,part) for t,name in ORDER for part in
+                 (('proposal','realign','write') if name=='proposal' else (name,)))
+
+
+def module_name(stage):
+    return {'warm':'route','realign':'predict','write':'proposal'}.get(stage,stage)
+
+
 def reader_splits(ds,groups,config):
     result = {k:list(v) for k,v in groups.items()}
     roles = ('proposal','approval','route')
@@ -42,11 +53,13 @@ def reader_splits(ds,groups,config):
 def activate(policy,t,stage):
     policy.eval().requires_grad_(False)
     policy.zero_grad(set_to_none=True)
-    part = getattr(policy.steps[t],'route' if stage=='warm' else stage)
+    part = getattr(policy.steps[t],module_name(stage))
     if stage=='route' and not t:
         policy.navigation_ready.fill_(True)
         part = part.navigation
     part.train().requires_grad_(True)
+    if stage=='write':
+        part.nominate.eval().requires_grad_(False)
     if stage=='warm':
         part.navigation.requires_grad_(False)
     return [p for p in part.parameters() if p.requires_grad]
@@ -270,7 +283,7 @@ def continuation_loss(policy,s,st,ref,menu,y):
                      feedback_changes=fb_change.sum(),act_changed=bits[...,:4].sum(),exp_changed=bits[...,4:].sum()),events
 
 
-def stage_loss(policy,s,ref,t,stage,y,source,turn):
+def stage_loss(policy,s,ref,t,stage,y,source,turn,offsets=None):
     st,history = prefix_state(policy,s,ref) if t else (start(s),{})
     menu = policy.menu(s,st,t)
     common = dict(**history,spent=st['spent'],history=st['h'],margin=margin(s,st))
@@ -284,7 +297,13 @@ def stage_loss(policy,s,ref,t,stage,y,source,turn):
                   sigma=obs['sigma'].mean(-1))
     use = menu['permission']&legal[...,None]
     events = {}
-    if stage=='predict':
+    if policy.repair.get('residual') and stage in ('predict','realign','proposal','write'):
+        from fate_oia.engine import ci26_residual
+        if stage in ('predict','realign'):
+            loss,info = ci26_residual.predict_contrast(menu,obs)
+        else:
+            loss,info = ci26_residual.proposal_loss(policy,s,st,t,menu,obs,y,source,offsets,turn,stage=='write')
+    elif stage=='predict':
         err = obs['values'].detach()-obs['mu']
         sigma = obs['sigma']
         dims = valid_channels(menu['op'],sigma.size(-1))

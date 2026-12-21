@@ -1,0 +1,4 @@
+residual: true
+swap_weight: 0.35
+content_weight: 0.50
+epochs: {predict: 1, proposal: 1, realign: 1, write: 2, approval: 2, warm: 2, route: 3}

@@ -28,7 +28,8 @@ from fate_oia.engine.ci26_replay import bind_source, verify_replay
 from fate_oia.models.ci26_repair import build_policy
 from fate_oia.engine import ci26_learn as repair_learn
 
-TESTS = ['tests/test_'+name+'.py' for name in ('ci26','ci26_repair','ci26_ceiling','aie_cf_fixture','aie_cf_pairs',
+TESTS = ['tests/test_'+name+'.py' for name in ('ci26','ci26_repair','ci26_ceiling','ci26_gate_flow',
+         'ci26_anchor','ci26_increment','ci26_residual','aie_cf_fixture','aie_cf_pairs',
          'aie_numeric_gate','aie_joint_source','vetra_tta_combo_calibrator','aie_action_to_reason_firewall',
          'aie_test_forward_rgb_only','aie_dino_frozen','aie_counterfactual_no_dino_rerun',
          'aie_deformable_reread','aie_foundation_equivalence','aie_accumulation_tail_flush',
@@ -57,7 +58,7 @@ def verify_preflight(root):
     base = json.loads((root/'split_manifest.json').read_bytes())['train']['B']
     if len(set(base['names']))!=16082 or base['count']!=16082:
         raise AssertionError('Preflight did not verify the full 16082-image base split')
-    stages = repair_learn.ORDER if 'repair' in manifest['config'] else ORDER
+    stages = repair_learn.order(manifest['config']) if 'repair' in manifest['config'] else ORDER
     for t,name in stages:
         tag = 'read%d_%s'%(t+1,name)
         grad = json.loads((root/'gradients'/(tag+'_01.json')).read_bytes())
@@ -118,6 +119,8 @@ class Experiment:
         self.opt = opt = replay.load_config('configs/vetra_ci26.yaml')
         if args.repair:
             opt['repair'] = replay.load_config('configs/ci26_repair.yaml')
+            if args.residual:
+                opt['repair'].update(replay.load_config('configs/ci26_residual.yaml'))
             opt['head_epochs'] = opt['repair']['epochs']
             opt['cost_per_read'] = opt['repair']['read_fee']
             if not math.isfinite(opt['cost_per_read']) or opt['cost_per_read']<=0:
@@ -142,10 +145,11 @@ class Experiment:
         self.cfg,self.ds,self.test,self.splits,manifest = setup(opt)
         if args.reader_base:
             self.reference = bind_source(self.base_dir,object_sha256(manifest),self.seed,opt)
-        if not self.smoke and (gate.get('reader_reference') != self.reference or gate.get('repair',False) != args.repair):
+        if not self.smoke and (gate.get('reader_reference') != self.reference or gate.get('repair',False) != args.repair
+                               or gate.get('residual',False) != args.residual):
             raise RuntimeError('Reference/repair mode differs from preflight')
         self.identity = object_sha256([self.source,manifest,self.seed,self.smoke,self.batch,self.accum,
-                                      file_sha256(args.speed),args.comparator,self.reference,args.repair])
+                                      file_sha256(args.speed),args.comparator,self.reference,args.repair,args.residual])
         self.comparator = args.comparator
         self.latest = self.root/'checkpoint_latest.pth'
         prior = self.root/'manifest.json'
@@ -393,7 +397,7 @@ class Experiment:
 
     def heads(self,model,policy,dep,ck):
         best = -1.
-        schedule,enable,compute = (repair_learn.ORDER,repair_learn.activate,repair_learn.stage_loss) if 'repair' in self.opt else (ORDER,activate,stage_loss)
+        schedule,enable,compute = (repair_learn.order(self.opt),repair_learn.activate,repair_learn.stage_loss) if 'repair' in self.opt else (ORDER,activate,stage_loss)
         if ck:
             policy.load_state_dict(ck['policy'])
             best = ck['best']
@@ -410,8 +414,17 @@ class Experiment:
                 restore_rng_state(ck['rng'])
                 epoch,offset,support = ck['epoch'],ck['offset'],ck['support']
                 counters = ck['counters']
-            role = {'predict':'proposal','warm':'route'}.get(stage,stage)
+            role = {'predict':'proposal','realign':'proposal','write':'proposal','warm':'route'}.get(stage,stage)
             tag = 'read%d_%s'%(t+1,stage)
+            anchor = None
+            fixed_address = None
+            if self.opt.get('repair',{}).get('residual') and stage in ('proposal','write'):
+                from fate_oia.engine.ci26_residual import FoldReference
+                anchor = FoldReference(self.root,t)
+                atomic(self.root/(tag+'_reference.json'),anchor.stats)
+            if stage in ('realign','write'):
+                fixed_address = digest_state(policy.steps[t].proposal.nominate.state_dict())
+                log(self.root,'address_frozen',stage=tag,sha=fixed_address)
             base_hash = frozen_fingerprint(model)
             log(self.root,'stage_begin',stage=tag,subset=role,trainable=sum(p.numel() for p in params),
                 epochs=epochs,offset=offset,epoch=epoch)
@@ -430,7 +443,8 @@ class Experiment:
                     optim.zero_grad(set_to_none=True)
                     if cpu['file_name']!=[self.ds.samples[i].file_name for i in order[offset:offset+len(src)]]:
                         raise RuntimeError('Reader input order drift')
-                    loss,info,events = compute(policy,s,dep['ref'],t,stage,y,torch.tensor(src,device='cuda'),epoch)
+                    extra = {} if anchor is None else {'offsets':anchor.batch(cpu['file_name'],y.device)}
+                    loss,info,events = compute(policy,s,dep['ref'],t,stage,y,torch.tensor(src,device='cuda'),epoch,**extra)
                     if not torch.isfinite(loss):
                         raise FloatingPointError(tag)
                     loss.backward()
@@ -450,7 +464,7 @@ class Experiment:
                     else:
                         counters['skipped_empty'] = counters.get('skipped_empty',0)+1
                     for key in ('pairs','wins','sign_wins','reused','possible','changed','reachable','paid','exposed',
-                                'address_pairs','address_wins','act_changed','exp_changed','feedback_changes'):
+                                'address_pairs','address_wins','action_pairs','action_wins','act_changed','exp_changed','feedback_changes'):
                         if key in info:
                             counters[key] = counters.get(key,0)+int(info[key])
                     for key in ('crossing','approved','undo','unsupported','rejected_risk'):
@@ -500,8 +514,10 @@ class Experiment:
                 checkpoint()
             if frozen_fingerprint(model)!=base_hash:
                 raise AssertionError('Base changed during '+tag)
+            if fixed_address and fixed_address!=digest_state(policy.steps[t].proposal.nominate.state_dict()):
+                raise AssertionError('Address generator changed after nomination: '+tag)
             atomic(self.root/(tag+'_COMPLETE.json'),dict(identity=self.identity,stage_id=stage_id,
-                head=digest_state(getattr(policy.steps[t],'route' if stage=='warm' else stage).state_dict()),base=base_hash))
+                head=digest_state(getattr(policy.steps[t],repair_learn.module_name(stage)).state_dict()),base=base_hash))
             ck = None
 
 
@@ -514,10 +530,13 @@ def main():
     parser.add_argument('--commit',default='preflight')
     parser.add_argument('--comparator',action='store_true')
     parser.add_argument('--repair',action='store_true')
+    parser.add_argument('--residual',action='store_true',help='Train source-held-out residual writer on frozen addresses')
     parser.add_argument('--reader-base',type=Path,help='Paired read-head retraining only; not a fresh base run')
     parser.add_argument('--smoke',action='store_true')
     parser.add_argument('--resume',action='store_true')
     args = parser.parse_args()
+    if args.residual and not args.repair:
+        parser.error('--residual requires --repair')
     if args.reader_base and (not args.repair or args.comparator or args.root.resolve()==args.reader_base.resolve()
                              or args.reader_base.resolve() in args.root.resolve().parents):
         parser.error('Use --repair with a distinct output tree and no --comparator')
@@ -536,7 +555,7 @@ def main():
             if args.smoke:
                 evidence = verify_preflight(args.root)
                 atomic(args.gate,dict(source=run.source,speed=run.speedsig,passed=True,identity=run.identity,
-                                      reader_reference=run.reference,repair=args.repair,
+                                      reader_reference=run.reference,repair=args.repair,residual=args.residual,
                                       root=str(args.root.resolve()),evidence=evidence,commit=args.commit))
                 print('CI26_PREFLIGHT_PASS',args.commit,run.source,flush=True)
         except BaseException:
