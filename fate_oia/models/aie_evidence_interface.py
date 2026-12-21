@@ -73,10 +73,11 @@ class AIEEvidenceInterface(nn.Module):
         bottom = yy
         return torch.stack((xx, yy, distance, front, left, right, upper, bottom), -1).reshape(h * w, 8)
 
-    def _condition(self, field: Tensor) -> Tensor:
+    def _condition(self, field: Tensor, *, return_content=False):
         position = self.position_projection(self._position_features(field.device, field.dtype))
-        layers = [norm(proj(field[:, i])) + position for i, (proj, norm) in enumerate(zip(self.layer_projections, self.layer_norms))]
-        return torch.stack(layers, dim=1)
+        layers = [norm(proj(field[:, i])) for i, (proj, norm) in enumerate(zip(self.layer_projections, self.layer_norms))]
+        result = torch.stack([x + position for x in layers], dim=1)
+        return (result, torch.stack(layers, dim=1), position) if return_content else result
 
     def forward(
         self,
@@ -103,7 +104,11 @@ class AIEEvidenceInterface(nn.Module):
             raise ValueError("AIE evidence interface received the wrong number of DINO layers")
         probes = self.probe_query_norm(action_nodes_primary.detach()[:, :, None, :] + self.role_embeddings[None, None, :, :])
         # The final branch owns no path into the primary ego encoder.
-        conditioned = self._condition(patch_tokens_by_layer.detach())
+        trace = getattr(self, 'ci26_trace', False)
+        if trace:
+            conditioned, content, position = self._condition(patch_tokens_by_layer.detach(), return_content=True)
+        else:
+            conditioned = self._condition(patch_tokens_by_layer.detach())
         q = self.query_projection(probes)
         layer_mix = torch.softmax(self.layer_router(probes), dim=-1)
         scores, values, layer_attentions = [], [], []
@@ -179,6 +184,9 @@ class AIEEvidenceInterface(nn.Module):
             "predicate_bias_strength": strength if predicate_bias_enabled else torch.zeros_like(strength),
             **agreement_result,
         }
+        if trace:
+            result.update(ci_content=content, ci_position=position, ci_xy=local_out['actual_xy'],
+                          ci_unpooled=local_out['unpooled_local'])
         if profile:
             result["_profile_evidence_global_time"] = global_end - global_start
             result["_profile_evidence_local_time"] = local_end - global_end

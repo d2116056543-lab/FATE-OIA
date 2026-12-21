@@ -60,6 +60,8 @@ class AIEDeformableReread(nn.Module):
         sampled_all = torch.stack(sampled_layers, dim=3)
         local = (sampled_all * weights[..., None]).sum(dim=(3, 4))
         return {
+            "unpooled_local": sampled_all,
+            "actual_xy": grid.float().add(1).mul(0.5),
             "local_token": local,
             "reference_point": reference,
             "sampling_offsets": offsets,

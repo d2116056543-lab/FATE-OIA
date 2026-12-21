@@ -1,0 +1,36 @@
+base: configs/fate_oia_train_360x640_vetra_replay_from_scratch_v2.yaml
+backbone: 'E:/sbw/FATE_Drive/fate_oia_vetra_from_scratch_staged_v1_worktree/ckp/reference/dino_deitsmall8_pretrain.pth'
+base_commit: b603b32c062df1ced347601f34d2784094f9bf98
+split_salt: vetra-ci26-source-v1
+seeds: [20260806, 20260807, 20260808]
+fractions: {B: 0.70, C: 0.10, proposal: 0.09, approval: 0.05, route: 0.06}
+eval_splits: [test]
+select: test_deploy_joint
+test_selected: true
+run_seeds: 1
+image_only: true
+feature_cache: false
+public_sha256: 55c8b267f479b614ec20858947ce361ba804846c193e20be74263a096bb6d75e
+speed_trials: [6, 10, 15, 30]
+max_memory_fraction: 0.82
+sdpa: true
+average_epochs: [4, 5, 6, 7, 8]
+horizon: 20
+workers: 6
+batch: 6
+accumulate: 5
+checkpoint_interval: 60
+action_sampling: balanced_pairs
+head_epochs: {predict: 2, proposal: 4, approval: 3, route: 4}
+head_lr: 0.0007
+beta: [1.5, 1.5]
+margin_radius: 0.1
+contrast_weight: 1.0
+sigma_floor: 0.05
+min_support: 3
+min_denominator: 10
+cost_per_read: 0.00001
+targets: [0.750000, 0.753808, 0.420000, 0.582839]
+bootstrap_reps: 5000
+bootstrap_seed: 24251
+reserve_mib: 768

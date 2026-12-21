@@ -7,6 +7,8 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from fate_oia.utils.aie_cf_pairs import selected_count, validate_plan
+
 
 def target_signed_margin(logits: Tensor, targets: Tensor) -> Tensor:
     return (2.0 * targets - 1.0) * logits
@@ -95,11 +97,17 @@ class AIECounterfactualEngine:
         *,
         global_update: int,
         action_scale: float,
+        action_plan: tuple[tuple[int, ...], ...] | None = None,
+        log_action_contrasts: bool = False,
     ) -> dict[str, Any]:
         batch = action_target.shape[0]
-        selected_batch = min(batch, max(1, int(batch * self.config.batch_fraction)))
+        selected_batch = selected_count(batch, self.config.batch_fraction)
+        if action_plan is not None:
+            validate_plan(action_plan, selected_batch, action_target.shape[1],
+                          self.config.max_actions_per_sample, self.config.max_atoms_per_event)
         signed_contribution = (2 * action_target - 1)[..., None] * output["bounded_contribution"]
         rows: list[dict[str, Any]] = []
+        attempts: list[dict[str, Any]] = []
         selected_drops, control_drops, support_values, valid_values, sufficiency_values = [], [], [], [], []
         selected_masks, control_masks, selected_logits, control_logits = [], [], [], []
         keep_masks, keep_logits, wrong_probe_masks, wrong_action_masks = [], [], [], []
@@ -108,14 +116,18 @@ class AIECounterfactualEngine:
         invalid: dict[str, int] = {}
         atom_count = 0
         for sample in range(selected_batch):
-            signed_margin = (2 * action_target[sample] - 1) * output["action_logits_final_train"][sample]
-            current_loss = torch.nn.functional.softplus(-signed_margin.float())
-            support = signed_contribution[sample].max(-1).values.float()
-            score = current_loss + 0.25 * (support - support.mean()) / support.std().clamp_min(1e-6)
-            ranked = torch.argsort(score, descending=True)
-            forced_action = int((global_update + sample) % action_target.shape[1])
-            action_order = torch.cat((ranked.new_tensor([forced_action]), ranked[ranked != forced_action]))
-            for action_id_tensor in action_order[: self.config.max_actions_per_sample]:
+            reserved = action_plan[sample] if action_plan is not None else None
+            if reserved is not None and len(reserved) == 2:
+                action_order = reserved
+            else:
+                signed_margin = (2 * action_target[sample] - 1) * output["action_logits_final_train"][sample]
+                current_loss = torch.nn.functional.softplus(-signed_margin.float())
+                support = signed_contribution[sample].max(-1).values.float()
+                score = current_loss + 0.25 * (support - support.mean()) / support.std().clamp_min(1e-6)
+                ranked = torch.argsort(score, descending=True)
+                forced_action = reserved[0] if reserved else int((global_update + sample) % action_target.shape[1])
+                action_order = torch.cat((ranked.new_tensor([forced_action]), ranked[ranked != forced_action]))
+            for slot, action_id_tensor in enumerate(action_order[: self.config.max_actions_per_sample]):
                 if atom_count >= self.config.max_atoms_per_event:
                     break
                 action_id = int(action_id_tensor)
@@ -127,6 +139,11 @@ class AIECounterfactualEngine:
                 selected_hard = (selected.detach() > 0.5).to(selected.dtype)
                 seed = deterministic_seed(file_names[sample], action_id, probe_id, global_update)
                 control, valid, overlap = matched_control_mask(selected_hard, region, seed, self.config.max_control_overlap)
+                if log_action_contrasts:
+                    attempts.append(dict(file_name=file_names[sample], update=global_update + 1,
+                                         sample=sample, slot=slot, action_id=action_id, probe_id=probe_id,
+                                         ranked=slot >= (len(reserved) if reserved else 1), valid=valid,
+                                         target=int(action_target[sample, action_id].item())))
                 if not valid:
                     invalid["control_overlap_or_support"] = invalid.get("control_overlap_or_support", 0) + 1
                     continue
@@ -205,6 +222,17 @@ class AIECounterfactualEngine:
                     "wrong_probe_drop": float(wrong_probe_drop.detach().cpu()),
                     "wrong_action_drop": float(wrong_action_drop.detach().cpu()),
                 })
+                if log_action_contrasts:
+                    # Record the four existing action responses, never infer a reason effect from them.
+                    masks = torch.stack([wrong_action_masks[-1], wrong_probe_masks[-1]]).float()
+                    shared = (masks * selected_hard.float()).sum(-1) / selected_hard.float().sum().clamp_min(1)
+                    values = torch.stack([output["action_logits_final_train"][sample].float(),
+                                          selected_logits[-1], control_logits[-1],
+                                          wrong_action_logits[-1], wrong_probe_logits[-1]])
+                    rows[-1].update(attempt=attempts[-1], wrong_action_id=wrong_action,
+                                    wrong_probe_id=wrong_probe, overlaps=shared.detach().cpu().tolist(),
+                                    action_logits=dict(zip(('base', 'selected', 'control', 'wrong_action', 'wrong_probe'),
+                                                           values.detach().cpu().tolist())))
                 atom_count += 1
         if selected_drops:
             selected_tensor = torch.stack(selected_drops)
@@ -256,5 +284,6 @@ class AIECounterfactualEngine:
             "wrong_probe_logits": wrong_probe_logit_tensor,
             "wrong_action_logits": wrong_action_logit_tensor,
             "cases": rows,
+            "attempts": attempts,
             "dino_calls_cf_event": 0,
         }

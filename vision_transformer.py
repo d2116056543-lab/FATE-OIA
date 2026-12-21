@@ -122,6 +122,10 @@ class Attention(nn.Module):
 
     def forward(self, x, register_hook=False, attention_mask_idxs = None):
         B, N, C = x.shape # (1, 3601, 384)
+        if getattr(self, 'ci26_fast', False) and not self.training and not register_hook and attention_mask_idxs is None:
+            q, k, v = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
+            y = torch.nn.functional.scaled_dot_product_attention(q, k, v, dropout_p=0., scale=self.scale)
+            return self.proj_drop(self.proj(y.transpose(1, 2).reshape(B, N, C))), None
         self.save_input(x)
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4) # (3, B, num_heads, N, C // num_heads)
         q, k, v = qkv[0], qkv[1], qkv[2] # (B, num_heads, N, C // num_heads)
