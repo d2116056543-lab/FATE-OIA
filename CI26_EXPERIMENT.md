@@ -13,7 +13,7 @@
 
 ## 训练日程
 
-`v7/full16082` 从随机任务头开始，主路每轮对官方 train 的 16,082 张原图各训练一次，不加载旧 `v6/full26` 的模型、断点或校准器。与 Replay V2 的 `calibration.exclude_from_training: false` 一致。`ci26_base.split_data` 中 `B` 是全部官方训练索引，配置 `fractions.B` 的 70% 只决定不另作辅助用途的 `base_only` 子集（11,272 张），不是主路样本上限。其余 4,810 张也全部参与主路梯度训练。校准、提议、审批和路由之间仍按前缀互斥，但都与主路重叠，不能称作对初判独立的留出样本。折外仅指校准器内部。test 不参与这些拟合。与历史实验对齐的是主路图数，不等于校准方法、总计算量或训练轨迹完全一致。
+源码 `v8`、运行目录 `full16082`。从随机任务头开始，主路每轮对官方 train 的 16,082 张原图各训练一次，不加载旧 `full26` 的模型、断点或校准器。与 Replay V2 的 `calibration.exclude_from_training: false` 一致。`ci26_base.split_data` 中 `B` 是全部官方训练索引，配置 `fractions.B` 的 70% 只决定不另作辅助用途的 `base_only` 子集（11,272 张），不是主路样本上限。其余 4,810 张也全部参与主路梯度训练。校准、提议、审批和路由之间仍按前缀互斥，但都与主路重叠，不能称作对初判独立的留出样本。折外仅指校准器内部。test 不参与这些拟合。与历史实验对齐的是主路图数，不等于校准方法、总计算量或训练轨迹完全一致。
 
 `split_manifest.json` 包含全量 `train.B.names`、分组文件名、逐类正例数及 test 顺序摘要。`manifest.json` 记录 `training_count=16082`、`updates_per_epoch=537`、`base_scope=official_train_all`。加载时逐批核对实际文件名及顺序，按 536 个 30 图窗口加最后 2 图更新，不丢尾、不补齐。封存前校验迭代器结束、更新数、覆盖数和唯一数，向 `events.jsonl` 写 `coverage_verified`。若恢复，沿用断点内已完成的前缀，从同轮确定性顺序的剩余位置开始。
 
@@ -63,14 +63,14 @@
 已实测 `bench/speed.json` 的机器不重复测速。对全新的目录可加 `-Benchmark`。`-Preflight` 在同一前台先执行目标测试和小流程，成功后才顺序进入正式训练。已有同版审核文件时省略 `-Preflight`。命令运行在远端 PowerShell 的源码根目录：
 
 ```powershell
-$rev='a8b39145fd3c83c5c52ce6b6e1928c38e80d9510'
-./scripts/run_ci26_foreground.ps1 -Commit $rev -Version v7 -RunName full16082 -Preflight
+$rev='e33af5016734756fb11e780b631a81b216c74080'
+./scripts/run_ci26_foreground.ps1 -Commit $rev -Version v8 -RunName full16082 -Preflight
 ```
 
 主进程是同步执行的 `python -B -u -m fate_oia.engine.train_ci26`，无任务计划、后台作业或另起训练服务。前台 SSH 断开不保证子进程存活；先检查 `manifest.json` 的 PID、进程实际命令行、`events.jsonl` 修改和 GPU，再决定是否续训。Windows 文件锁防止同一输出目录双开。仅在原进程已退出、断点可读、代码与清单相同且没有未解决的模型异常时，执行：
 
 ```powershell
-./scripts/run_ci26_foreground.ps1 -Commit $rev -Version v7 -RunName full16082 -Resume
+./scripts/run_ci26_foreground.ps1 -Commit $rev -Version v8 -RunName full16082 -Resume
 ```
 
 预检从干净随机任务头起步，B 600 张、C 450 张、提议与审批各 450 张、路由 600 张、test 60 张。主路 20 次更新，其中恢复点专门覆盖反事实非零区间；每个读头的提议与审批各 2 轮，预测与路由各 1 轮。预检与正式训练不共享任务权重或阈值。检查测试退出码、恢复状态及下一步更新、初判两视图与关读输出、强制预算 0/1/2、阶段梯度、实际路由改判、自由读取和无标签导出复现。正式入口重新核对 `gate_版本.json` 的源码、测速、提交、测试及输出指纹；旧失败预检不能授权新版本。
