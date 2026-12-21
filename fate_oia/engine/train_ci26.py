@@ -29,7 +29,7 @@ from fate_oia.engine.ci26_schedule import training_plan
 from fate_oia.models.ci26_repair import build_policy
 from fate_oia.engine import ci26_learn as repair_learn
 
-TESTS = ['tests/test_'+name+'.py' for name in ('ci26','ci26_schedule','ci26_sparse','ci26_repair','ci26_ceiling','ci26_gate_flow',
+TESTS = ['tests/test_'+name+'.py' for name in ('ci26','ci26_schedule','ci26_sparse','ci26_joint','ci26_repair','ci26_ceiling','ci26_gate_flow',
          'ci26_anchor','ci26_increment','ci26_residual','ci26_reuse','ci26_opportunity','ci26_console',
          'ci26_conditional','ci26_semantics','ci26_reserve','aie_cf_fixture','aie_cf_pairs',
          'aie_numeric_gate','aie_joint_source','vetra_tta_combo_calibrator','aie_action_to_reason_firewall',
@@ -51,6 +51,11 @@ def verify_preflight(root):
     observed = {x['event'] for x in events}
     required = {'zero_verified','forced_controls','complete','replayed_deployment'}
     manifest = json.loads((root/'manifest.json').read_bytes())
+    if manifest['config'].get('joint_evidence'):
+        required.add('joint_transferred')
+        probe = next(e['joint']['paths'] for e in events if e['event']=='base_update' and e['update']==1)
+        if len(probe)!=11 or any(not math.isfinite(v) or v<=0 for v in probe.values()):
+            raise AssertionError(('Missing conditional observation gradient',probe))
     if manifest.get('reader_reference'):
         required.add('exact_reference_replay')
     else:
@@ -121,8 +126,12 @@ class Experiment:
         self.opt = opt = replay.load_config('configs/vetra_ci26.yaml')
         self.plan = training_plan(opt, args.base_epochs)
         self.plan['implicit_spatial'] = opt['implicit_spatial'] = args.implicit_spatial
+        if args.joint_evidence:
+            self.plan['joint_evidence'] = opt['joint_evidence'] = .2
         if args.repair:
             opt['repair'] = replay.load_config('configs/ci26_repair.yaml')
+            if args.joint_evidence:
+                opt['repair']['aligned'] = True
             if args.residual:
                 opt['repair'].update(replay.load_config('configs/ci26_residual.yaml'))
             if args.reserve:
@@ -339,6 +348,10 @@ class Experiment:
         log(self.root,'base_locked',selected=base['score']['tag'],model=before,decoder=base['dep']['hash'])
         seed_all(self.seed+2600)
         policy = build_policy(model.foundation.predicate_head.names,self.cfg,self.opt).cuda()
+        if self.opt.get('joint_evidence'):
+            from fate_oia.engine.ci26_joint import transfer
+            n = transfer(model.foundation.trunk.acquisition,policy)
+            log(self.root,'joint_transferred',tensors=n,base=before,selected=base['score']['tag'])
         dep = device_copy(base['dep'])
         self.verify_zero(model,policy,dep)
         self.heads(model,policy,dep,latest if latest and latest['stage']=='head' else None)
@@ -546,6 +559,7 @@ def main():
     parser.add_argument('--comparator',action='store_true')
     parser.add_argument('--base-epochs',type=int,help='Explicit full-data primary epochs, independent of averaging')
     parser.add_argument('--implicit-spatial',action='store_true',help='Use the entmax support Jacobian in primary training')
+    parser.add_argument('--joint-evidence',action='store_true',help='Train both observation steps jointly with primary maps and nodes')
     parser.add_argument('--repair',action='store_true')
     parser.add_argument('--residual',action='store_true',help='Train source-held-out residual writer on frozen addresses')
     parser.add_argument('--reserve',action='store_true',help='Corroborate first-read subthreshold evidence on disjoint supports')
@@ -553,6 +567,9 @@ def main():
     parser.add_argument('--smoke',action='store_true')
     parser.add_argument('--resume',action='store_true')
     args = parser.parse_args()
+    if args.joint_evidence and (not args.repair or not args.implicit_spatial or args.reader_base or args.residual
+                                or args.reserve or args.comparator or args.base_epochs!=20):
+        parser.error('Joint read training requires --repair --implicit-spatial --base-epochs 20 and a fresh primary')
     if args.reader_base and (args.base_epochs is not None or args.implicit_spatial):
         parser.error('A frozen reader reference is not a new primary training run')
     if args.residual and not args.repair:

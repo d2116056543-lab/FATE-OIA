@@ -167,6 +167,9 @@ def make_base(cfg, opt):
     if opt.get('implicit_spatial', False):
         from fate_oia.models.ci26_sparse import bind_spatial
         bind_spatial(model)
+    if opt.get('joint_evidence'):
+        from fate_oia.engine.ci26_joint import attach
+        attach(model,cfg,opt)
     if opt['sdpa']:
         for block in model.foundation.dino.backbone.blocks:
             block.attn.ci26_fast = True
@@ -206,6 +209,7 @@ def truth(batch):
 class BaseStep:
     def __init__(self, cfg, opt, model, seed, builder):
         self.model, self.cfg, self.builder = model, cfg, builder
+        self.joint = opt.get('joint_evidence',0.)
         self.grammar = replay.ACPRReasonGrammar(cfg['primary']['reason_grammar'])
         params = cfg['counterfactual']
         cf = replay.AIECounterfactualConfig(**{k:params[k] for k in replay.AIECounterfactualConfig.__dataclass_fields__})
@@ -235,6 +239,7 @@ class BaseStep:
         for group in optim.param_groups:
             group['lr'] = group['base_lr'] * sched['lr']
         losses, cases, coverage = [], [], []
+        joint_log = {}
         scales,cf_factor = window_weights([len(x['file_name']) for x in batches],cfg['training']['batch_size'])
         attempts = []
         for ix, cpu in enumerate(batches):
@@ -243,7 +248,11 @@ class BaseStep:
             use_cf = ix+1 == len(batches) and (force_cf or (sched['cf'] > 0 and
                      (step+1) % cfg['counterfactual']['interval_optimizer_updates'] == 0))
             with torch.autocast('cuda', dtype=torch.bfloat16):
-                out = model(batch['image'], action_scale=sched['action'], reason_scale=sched['reason'])
+                model.action_evidence.ci26_trace = bool(self.joint)
+                try:
+                    out = model(batch['image'], action_scale=sched['action'], reason_scale=sched['reason'])
+                finally:
+                    model.action_evidence.ci26_trace = False
                 replay.attach_grammar_masks(out, model)
                 event = None
                 if use_cf:
@@ -260,6 +269,18 @@ class BaseStep:
                     attempts = event['attempts']
                 loss, rows, _, confidence = replay.compute_losses(out, batch, structured, cfg, self.grammar,
                                          event, sched['grounding'], sched['cf']*cf_factor, self.memory)
+                if self.joint:
+                    from fate_oia.engine.ci26_joint import train_observation,probe_gradients
+                    with torch.autocast('cuda',enabled=False):
+                        extra,diag = train_observation(model,out,truth(batch),cfg,step+ix)
+                        factor = self.joint*sched['grounding']
+                        loss = loss+extra*factor
+                        if ix==0 and step==0:
+                            joint_log['paths'] = probe_gradients(model,extra)
+                        for key,value in dict(diag,loss=extra.detach()).items():
+                            joint_log[key] = joint_log.get(key,0.)+value.float()*scales[ix]/len(batches)
+                        joint_log['weight'] = factor
+                        del extra,diag
                 loss = loss*scales[ix]
             replay.enqueue_reason_rank_memory(self.memory, out['reason_logits_final_train'], batch['reason'],
                 replay.reason_negative_weight(batch['reason'], confidence, cfg['counter_evidence']['zero_negative_floor']),
@@ -279,5 +300,6 @@ class BaseStep:
         optim.step()
         optim.zero_grad(set_to_none=True)
         return dict(loss=torch.stack(losses).mean().item(), components=rows, gradients=norms, total_grad=norm.item(),
+                    joint=joint_log,
                     schedule=sched, named_coverage=torch.stack(coverage).mean().item(), cf_cases=cases,
                     cf_normalization=cf_factor,cf_attempts=attempts)

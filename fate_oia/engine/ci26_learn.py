@@ -100,6 +100,9 @@ def prefix_state(policy,s,ref):
 
 
 def address_challenge(policy,s,st,t,menu,obs,y):
+    if policy.repair.get('aligned'):
+        from fate_oia.engine.ci26_locked import locked_challenge
+        return locked_challenge(policy,s,st,t,menu,obs,y)
     # Score the same question, operator, partner and fee at another real address.
     n,m = menu['index'].shape
     a = torch.randint(144,(n,m),device=y.device)

@@ -81,6 +81,7 @@ class ContextNomination(Nominate):
     def __init__(self, use_map=False):
         super().__init__()
         self.use_map = use_map
+        self.aligned = False
         self.scene_key = nn.Linear(KEYS, WIDTH, bias=False)
         self.context = nn.Linear(25,WIDTH,bias=False)
 
@@ -117,6 +118,10 @@ class ContextNomination(Nominate):
         if mode=='no_explicit_hint':
             hint = torch.zeros_like(hint)
         guided = visual + common_key + self.rho(q).sigmoid()[...,None]*hint
+        if self.aligned and label_guidance:
+            # A prior is a vote in the ranked field, never a post-ranking overwrite.
+            focus = focused.log1p().clamp_max(4.)
+            guided = guided + torch.stack((focus, -.25*focus),2)
         # An observed pole cannot also serve as its own counter-region.
         grid = torch.arange(144,device=device)
         used = (grid[None,:,None]==state['used'][:,None]).any(-1)
@@ -131,7 +136,7 @@ class ContextNomination(Nominate):
         op = code%2
         link = take(partner,j).masked_fill(code%4>=2,-1)
         # One action alternative uses the label peak, not all roles or the reason-private branch.
-        if label_guidance:
+        if label_guidance and not self.aligned:
             primary = focused[:,:4].masked_fill(used[:,None],-1.).argmax(-1)
             prev = centers[:,:16:4]
             secondary = torch.where(prev[...,1]==primary,prev[...,0],prev[...,1])
@@ -143,7 +148,10 @@ class ContextNomination(Nominate):
             link = link.scatter(1,at,fixed['partner'])
         sites = reader.center[centers]
         if label_guidance and mode!='block_center':
-            sites[:,:16:4] = refine(attention[:,:4],centers[:,:16:4],reader)
+            if self.aligned:
+                sites = refine(attention,centers.reshape(n,25,8),reader).reshape_as(centers)
+            else:
+                sites[:,:16:4] = refine(attention[:,:4],centers[:,:16:4],reader)
         if fixed is not None and 'sites' in fixed:
             at = fixed['index']
             old = fixed['sites']
@@ -231,6 +239,7 @@ class ConditionalReader(ActivePolicy):
         self.reader.wide = self.repair.get('full_layer',False)
         for t,step in enumerate(self.steps):
             step.proposal = ContrastWriter(opt['beta'],self.repair.get('label_prior',False))
+            step.proposal.nominate.aligned = self.repair.get('aligned',False)
             if self.reader.wide:
                 width = DETAIL+384
                 for net in (step.predict.mean,step.predict.std):
@@ -261,7 +270,10 @@ class ConditionalReader(ActivePolicy):
         scale = sigma.detach()
         nu = innovation(values,mu.detach(),scale,'no_anchor',mask)
         contrast = innovation(values,mu.detach(),scale,'unconditional',mask)
-        rms = (contrast.square().sum(-1,keepdim=True)/mask.sum(-1,keepdim=True)).sqrt()
+        # A stopped row has a zero contrast. Use a zero subgradient rather than
+        # differentiating sqrt(0) now that purchased values can require gradients.
+        power = contrast.square().sum(-1,keepdim=True)/mask.sum(-1,keepdim=True)
+        rms = power.clamp_min(1.e-20).sqrt().masked_fill(power==0,0) if self.repair.get('aligned') else power.sqrt()
         e = nu*rms/(rms+self.repair['anchor_floor'])
         if mode in ('no_content','unconditional','no_anchor'):
             e = innovation(values,mu.detach(),scale,mode,mask)
