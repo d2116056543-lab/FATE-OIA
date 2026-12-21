@@ -28,8 +28,9 @@ def donor_order(counts,groups):
 from fate_oia.utils.aie_joint_source import audit_links, path_effects
 
 
-def sparse_mask(reader,pair,active):
-    cells = (reader.center[pair][...,None]+reader.offset).flatten(1)
+def sparse_mask(reader,pair,active,sites=None):
+    points = reader.center[pair] if sites is None else sites
+    cells = (points[...,None]+reader.offset).flatten(1)
     mask = torch.zeros(len(cells),3600,device=cells.device,dtype=torch.bool)
     return mask.scatter_(1,cells,True) & active[:,None]
 
@@ -82,8 +83,14 @@ def replay_arms(model,policy,s,dep,end,trace,names=None):
     valid_donor = torch.as_tensor(valid_donor,device=active.device)
     aa,bb = a['ins']['centers'][:,0],b['ins']['centers'][:,0]
     match,ok = matched_centers(aa,bb)
-    m = sparse_mask(policy.reader,aa,active)
-    alt = sparse_mask(policy.reader,match,active&ok)
+    def exact_points(record,blocks):
+        if 'sites' in record['ins']:
+            return record['ins']['sites'][:,0]
+        return policy.reader.center[blocks]
+    site_a,site_b = exact_points(a,aa),exact_points(b,bb)
+    site_alt = policy.reader.center[match]+site_a-policy.reader.center[aa]
+    m = sparse_mask(policy.reader,aa,active,site_a)
+    alt = sparse_mask(policy.reader,match,active&ok,site_alt)
     if (m&alt).any() or not torch.equal(m.sum(-1)[ok],alt.sum(-1)[ok]):
         raise ValueError('Unmatched footprint')
     def locked(s2,st,t,ins,on,price):
@@ -95,7 +102,7 @@ def replay_arms(model,policy,s,dep,end,trace,names=None):
         ins,on,_ = locked(s2,st,t,ins,on,price)
         if t:
             return ins,on,None
-        x = policy.reader.purchase(s2,match[:,None],ins['op'],(active&ok)[:,None])
+        x = policy.reader.purchase(s2,match[:,None],ins['op'],(active&ok)[:,None],sites=site_alt[:,None])
         return ins,on,x
     def wrong(s2,st,t,ins,on,price):
         menu = policy.menu(s2,st,t)
@@ -106,6 +113,8 @@ def replay_arms(model,policy,s,dep,end,trace,names=None):
     def swap_address(s2,st,t,ins,on,price):
         original = trace[t]['ins']
         choice = dict(original,centers=original['centers'][donors])
+        if 'sites' in original:
+            choice.update(sites=original['sites'][donors])
         bound = policy.rebind(s2,st,t,choice)
         return bound,trace[t]['obs']['active'][:,0]&bound['legal'][:,0],None
     def swap_history(s2,st,t,ins,on,price):
@@ -134,13 +143,24 @@ def replay_arms(model,policy,s,dep,end,trace,names=None):
         add(mode,mode=mode,override=locked,counts=end['spent'])
     add('state_only_free',mode='state_only')
     add('fixed_stop',mode='fixed_stop')
-    add('one_free',budget=1)
+    add('one_free',budget=1,mode='myopic' if 'repair' in policy.opt else 'live')
+    if policy.opt.get('repair',{}).get('label_prior'):
+        for mode in ('no_label_prior','wrong_label_prior','no_explicit_hint'):
+            add(mode,mode=mode,counts=end['spent'])
+        def centered(s2,st,t,ins,on,price):
+            fixed = trace[t]['ins']
+            block = dict(fixed,sites=policy.reader.center[fixed['centers']])
+            bound = policy.rebind(s2,st,t,block)
+            return bound,trace[t]['obs']['active'][:,0]&bound['legal'][:,0],None
+        add('block_center',override=centered,counts=end['spent'])
+    if policy.opt.get('repair',{}).get('full_layer'):
+        add('compressed',mode='compressed',override=locked,counts=end['spent'])
     add('wrong_question',override=wrong,counts=end['spent'])
     add('matched_wrong_address',override=swap_address,counts=end['spent'])
     add('matched_wrong_history',override=swap_history,counts=end['spent'])
     donor_valid = valid_donor & (costs['matched_wrong_address']==end['spent'])
     donor_valid &= (aa!=aa[donors]).any(1)
-    add('wrong_content',override=content,counts=end['spent'])
+    wrong_path = add('wrong_content',override=content,counts=end['spent'])
     # Compare the operators at exactly the same addresses, permissions and number of reads.
     for key,op in [('layer',0),('cross',1)]:
         def change(s2,st,t,ins,on,price):
@@ -160,7 +180,7 @@ def replay_arms(model,policy,s,dep,end,trace,names=None):
     add('reverse_locked',override=reverse)
     add('matched',dict(s,detail=intervene(s['detail'],alt,'remove')),override=first)
     add('only',dict(s,detail=intervene(s['detail'],m,'only')),override=first)
-    add('remove_second',dict(s,detail=intervene(s['detail'],sparse_mask(policy.reader,bb,end['spent']>1),'remove')),override=locked)
+    add('remove_second',dict(s,detail=intervene(s['detail'],sparse_mask(policy.reader,bb,end['spent']>1,site_b),'remove')),override=locked)
     if active.any():
         for key,mask,kind in [('full_remove',m,'remove'),('full_only',m,'only'),('full_matched',alt,'remove')]:
             modified = full_reencode(model,s,dep,mask,kind)
@@ -202,5 +222,19 @@ def replay_arms(model,policy,s,dep,end,trace,names=None):
                    donor_valid=donor_valid,history_valid=valid_donor&(end['spent']==2),
                    actual_second=b['ins']['index'][:,0],**elapsed,
                    replacement_next=reverse_b['ins']['index'][:,0],source=a['ins']['index'][:,0],
-                   first_cells=aa,second_cells=bb)
+                   first_cells=aa,second_cells=bb,first_sites=site_a,second_sites=site_b,matched_sites=site_alt)
+    if 'repair' in policy.opt:
+        # Eligibility is decided before either proposal is inspected. This is not a dual-write claim.
+        pair_ids = pair.clamp_min(0)
+        price = a['price']
+        both = price['planned_permission'].gather(1,pair_ids).all(1)
+        receipt.update(pair_eligible=active&ok&(secondary>=0)&both,
+                       pair_granted=a['ins']['permission'][:,0].gather(1,pair_ids).all(1),
+                       pair_accepted=a['decision']['approved'][:,0].gather(1,pair_ids).all(1))
+        for name,record in [('actual',a),('control',wrong_path[0])]:
+            # Reuse only the same paid vectors. Removing the pre-grant mask is diagnostic, not a new write.
+            planned = dict(record['ins'],permission=price['planned_permission'][:,None])
+            shift,_ = policy.steps[0].proposal(record['obs']['e'],planned)
+            receipt['pair_'+name] = shift[:,0].gather(1,pair_ids)
+        receipt['pair_eligible'] &= ((s['p0']>0)&(s['p0']<1)).gather(1,pair_ids).all(1)
     return result,costs,receipt

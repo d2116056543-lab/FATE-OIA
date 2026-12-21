@@ -21,6 +21,17 @@ def coarse(x):
     return x.reshape(*x.shape[:-1], 9, 5, 16, 5).mean((-1,-3)).flatten(-2)
 
 
+def refine(attention, cells, reader):
+    # Keep all five offsets within the selected 5 x 5 block. No detail vector is read here.
+    offsets = torch.tensor([-81,-80,-79,-1,0,1,79,80,81],device=attention.device)
+    default = reader.center[cells]
+    points = default[...,None]+offsets
+    addresses = points[...,None]+reader.offset
+    weights = attention.gather(-1,addresses.flatten(2)).reshape_as(addresses).sum(-1)
+    best = weights.argmax(-1,keepdim=True)
+    return torch.where(weights.amax(-1)>0,points.gather(-1,best).squeeze(-1),default)
+
+
 def footprint(xy, weights):
     xy = xy.float().clamp(0,1)
     x, y = xy[...,0]*79, xy[...,1]*44
@@ -71,7 +82,9 @@ def scene(out, p0, threshold, original, flip):
     signs = coarse(role)*3600
     common = signs.sum(2).mean(1, keepdim=True)
     diff = signs.sum(2)-common
+    label_attention = out['label_attention'].float()
     return dict(p0=p0, tau=threshold, nodes=out['label_nodes'].float(), original=original, flip=flip,
+                label_map=coarse(label_attention)*3600,label_attention=label_attention,
                 visual=vis, prior=prior, role=signs, common=common, diff=diff, mass=mass,
                 detail=out['ci_content'], old_xy=out['ci_xy'], old_points=out['ci_unpooled'],
                 position=out['ci_position'], raw=out['patch_tokens_by_layer_raw'])
@@ -123,17 +136,20 @@ class SceneReader(nn.Module):
         xy = self.coords.expand(len(vis),-1,-1)
         return torch.cat((vis,priors,xy,role.asinh()),2),common,diff
 
-    def purchase(self, s, centers, op, active, mode='live'):
+    def purchase(self, s, centers, op, active, mode='live', sites=None):
         # Only the paid rows gather vectors; STOP must not index a dummy location.
         rows, cols = active.nonzero(as_tuple=True)
+        width = DETAIL+384 if getattr(self,'wide',False) else DETAIL
         if mode == 'old_points':
             value = self.old_contrast(s, rows, centers[rows,cols])
-            result = value.new_zeros((*active.shape,2,DETAIL))
-            result[rows,cols] = value
+            result = value.new_zeros((*active.shape,2,width))
+            result[rows,cols,: ,:DETAIL] = value
             return result
-        locations = self.center[centers[rows,cols]][...,None]+self.offset
-        x = s['detail'][rows[:,None,None,None],torch.arange(3,device=rows.device)[None,None,:,None],
-                        locations[:,:,None,:]].float() @ self.projection
+        selected = self.center[centers[rows,cols]] if sites is None else sites[rows,cols]
+        locations = selected[...,None]+self.offset
+        full = s['detail'][rows[:,None,None,None],torch.arange(3,device=rows.device)[None,None,:,None],
+                           locations[:,:,None,:]].float()
+        x = full @ self.projection
         spatial = torch.einsum('df,nplfc->npldc',self.cross,x).flatten(2)
         layers = torch.einsum('dl,nplfc->npdfc',self.helmert,x).flatten(2)
         layers = F.pad(layers,(0,DETAIL-10*CHANNELS))
@@ -142,7 +158,12 @@ class SceneReader(nn.Module):
         else:
             operator = op[rows,cols]
             value = torch.where(operator[:,None,None].bool(),spatial,layers)
-        result = value.new_zeros((*active.shape,2,DETAIL))
+        if width>DETAIL:
+            # Same paid 30 vectors. Retain the semantic layer contrast before random compression.
+            wide = (full[:,:,2]-full[:,:,0]).mean(2)/math.sqrt(2)
+            wide = wide.masked_fill(op[rows,cols][:,None,None].bool(),0)
+            value = torch.cat((value,torch.zeros_like(wide) if mode=='mean' else wide),-1)
+        result = value.new_zeros((*active.shape,2,width))
         result[rows,cols] = value
         return result
 

@@ -1,0 +1,19 @@
+version: 9
+taskwise: true
+label_prior: true
+full_layer: true
+crossing_weight: 8.0
+read_fee: 0.0025
+reference_sha256: 1b52c46805daaf21e40d9ec6c66222b7b280c370a73bb76deb085772ff96eff6
+reader_salt: ci26-r9-role-v1
+base_only_fractions: [0.50, 0.23, 0.27]
+epochs: {predict: 1, proposal: 3, approval: 2, warm: 2, route: 3}
+anchor_floor: 0.10
+explore_first: 0.25
+rollouts: 6
+tau_temperature: 0.32
+direct_aux: 0.35
+advantage_weight: 0.20
+margin_weight: 0.35
+min_scale: 0.025
+max_scale: 0.80

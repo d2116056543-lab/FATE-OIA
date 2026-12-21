@@ -24,9 +24,11 @@ from fate_oia.engine.ci26_bench import setup
 from fate_oia.engine.ci26_deploy import collect_calibration, device_copy, views
 from fate_oia.engine.ci26_eval import evaluate, save_table, NAMES
 from fate_oia.engine.ci26_losses import ORDER, activate, stage_loss
-from fate_oia.models.ci26_policy import ActivePolicy
+from fate_oia.engine.ci26_replay import bind_source, verify_replay
+from fate_oia.models.ci26_repair import build_policy
+from fate_oia.engine import ci26_learn as repair_learn
 
-TESTS = ['tests/test_'+name+'.py' for name in ('ci26','aie_cf_fixture','aie_cf_pairs',
+TESTS = ['tests/test_'+name+'.py' for name in ('ci26','ci26_repair','ci26_ceiling','aie_cf_fixture','aie_cf_pairs',
          'aie_numeric_gate','aie_joint_source','vetra_tta_combo_calibrator','aie_action_to_reason_firewall',
          'aie_test_forward_rgb_only','aie_dino_frozen','aie_counterfactual_no_dino_rerun',
          'aie_deformable_reread','aie_foundation_equivalence','aie_accumulation_tail_flush',
@@ -44,19 +46,24 @@ def verify_tests(root):
 def verify_preflight(root):
     events = [json.loads(s) for s in (root/'events.jsonl').read_text(encoding='utf8').splitlines()]
     observed = {x['event'] for x in events}
-    required = {'resume_verified','zero_verified','forced_controls','complete','replayed_deployment','resume_next_step',
-                'coverage_verified'}
+    required = {'zero_verified','forced_controls','complete','replayed_deployment'}
+    manifest = json.loads((root/'manifest.json').read_bytes())
+    if manifest.get('reader_reference'):
+        required.add('exact_reference_replay')
+    else:
+        required.update(('resume_verified','resume_next_step','coverage_verified'))
     if not required.issubset(observed):
         raise AssertionError(required-observed)
     base = json.loads((root/'split_manifest.json').read_bytes())['train']['B']
     if len(set(base['names']))!=16082 or base['count']!=16082:
         raise AssertionError('Preflight did not verify the full 16082-image base split')
-    for t,name in ORDER:
+    stages = repair_learn.ORDER if 'repair' in manifest['config'] else ORDER
+    for t,name in stages:
         tag = 'read%d_%s'%(t+1,name)
         grad = json.loads((root/'gradients'/(tag+'_01.json')).read_bytes())
         if not (root/(tag+'_COMPLETE.json')).exists() or not any(v and v>0 for v in grad.values()):
             raise AssertionError('Missing stage: '+tag)
-        if name=='route':
+        if name in ('route','warm'):
             totals = [e for e in events if e['event']=='stage_summary' and e['stage']==tag]
             if not totals or not totals[-1]['counters'].get('changed'):
                 raise AssertionError('No observed policy changes: '+tag)
@@ -109,6 +116,14 @@ class Experiment:
         self.root = args.root.resolve()
         self.root.mkdir(parents=True,exist_ok=True)
         self.opt = opt = replay.load_config('configs/vetra_ci26.yaml')
+        if args.repair:
+            opt['repair'] = replay.load_config('configs/ci26_repair.yaml')
+            opt['head_epochs'] = opt['repair']['epochs']
+            opt['cost_per_read'] = opt['repair']['read_fee']
+            if not math.isfinite(opt['cost_per_read']) or opt['cost_per_read']<=0:
+                raise ValueError('Reader cost must be finite and positive')
+        self.base_dir = args.reader_base.resolve() if args.reader_base else self.root
+        self.reference = None
         speed = json.loads(args.speed.read_bytes())
         if speed['signature']!=file_sha256('configs/vetra_ci26.yaml') or speed['device']!=torch.cuda.get_device_name():
             raise RuntimeError('Benchmark is not applicable')
@@ -125,8 +140,12 @@ class Experiment:
                     or gate['evidence']!=verify_preflight(Path(gate['root'])) or args.commit!=gate['commit']):
                 raise RuntimeError('Run preflight again on this exact source before full training')
         self.cfg,self.ds,self.test,self.splits,manifest = setup(opt)
+        if args.reader_base:
+            self.reference = bind_source(self.base_dir,object_sha256(manifest),self.seed,opt)
+        if not self.smoke and (gate.get('reader_reference') != self.reference or gate.get('repair',False) != args.repair):
+            raise RuntimeError('Reference/repair mode differs from preflight')
         self.identity = object_sha256([self.source,manifest,self.seed,self.smoke,self.batch,self.accum,
-                                      file_sha256(args.speed),args.comparator])
+                                      file_sha256(args.speed),args.comparator,self.reference,args.repair])
         self.comparator = args.comparator
         self.latest = self.root/'checkpoint_latest.pth'
         prior = self.root/'manifest.json'
@@ -140,8 +159,11 @@ class Experiment:
         self.train_ids = self.splits['B'][:]
         if self.train_ids != list(range(16082)) or len(self.train_ids)!=len(self.ds):
             raise RuntimeError('Base training must cover the full official train split exactly once')
+        if args.repair:
+            self.splits = repair_learn.reader_splits(self.ds,self.splits,opt['repair'])
         if self.smoke:
-            self.train_ids = shuffled(self.splits['base_only'],self.seed)[:600]
+            if not self.reference:
+                self.train_ids = shuffled(self.splits['base_only'],self.seed)[:600]
             for name,n in (('proposal',450),('approval',450),('route',600),('C',450)):
                 self.splits[name] = shuffled(self.splits[name],self.seed)[:n]
             opt['bootstrap_reps']=32
@@ -154,16 +176,22 @@ class Experiment:
         self.speedsig = file_sha256(args.speed)
         self.sources = {k:i for i,k in enumerate(sorted(set(prefix(r.file_name) for r in self.ds.samples)))}
         atomic(prior,dict(identity=self.identity,source=self.source,config=opt,split_sha=object_sha256(manifest),
-               seed=self.seed,smoke=self.smoke,task_init='random',feature_cache=False,comparator=args.comparator,
-               base_scope='smoke_subset' if self.smoke else 'official_train_all',
-               calibration_excluded_from_training=self.smoke,base_names_hash=object_sha256(
+               seed=self.seed,smoke=self.smoke,task_init='frozen_reference' if self.reference else 'random',
+               feature_cache=False,comparator=args.comparator,reader_reference=self.reference,
+               base_scope='smoke_subset' if self.smoke and not self.reference else 'official_train_all',
+               calibration_excluded_from_training=self.smoke and not self.reference,base_names_hash=object_sha256(
                    [self.ds.samples[i].file_name for i in self.train_ids]),
                public_backbone=opt['public_sha256'],training_count=len(self.train_ids),test_count=len(test_ids),
                device=torch.cuda.get_device_name(),torch=str(torch.__version__),pid=os.getpid(),workers=self.workers,
-               batch=self.batch,accum=self.accum,epochs=self.end_epoch,scheduled_updates=self.total,
-               updates_per_epoch=self.steps_per_epoch,internal_test_selected=True,publication_blind_test=False,
+               batch=self.batch,accum=self.accum,epochs=0 if self.reference else self.end_epoch,
+               scheduled_updates=0 if self.reference else self.total,
+               updates_per_epoch=0 if self.reference else self.steps_per_epoch,internal_test_selected=True,publication_blind_test=False,
                reference_config=file_sha256(opt['base']),command=sys.argv,commit=args.commit))
         atomic(self.root/'split_manifest.json',manifest)
+        if args.repair:
+            readers = {k:[self.ds.samples[i].file_name for i in self.splits[k]] for k in ('C','proposal','approval','route')}
+            atomic(self.root/'reader_split.json',dict(names=readers,sha256=object_sha256(readers),
+                    counts={k:len(v) for k,v in readers.items()},base_seen_all=bool(self.reference or not self.smoke)))
         log(self.root,'init',identity=self.identity,batch=self.batch,accum=self.accum,model_rng=self.seed,
             test=len(test_ids),train=len(self.train_ids),steps=self.steps_per_epoch,space=verify_space(self.root,opt),
             pid=os.getpid(),resume=args.resume,source=self.source)
@@ -283,10 +311,12 @@ class Experiment:
         seed_all(self.seed)
         model = make_base(self.cfg,self.opt)
         latest = get_best(self.root,self.latest,self.identity) if self.latest.exists() else None
-        if not (self.root/'BASE_COMPLETE.json').exists():
+        if not self.reference and not (self.root/'BASE_COMPLETE.json').exists():
             self.base(model,latest)
             latest = None
-        base = get_best(self.root,'best_base.pth',self.identity)
+        base = get_best(self.base_dir,'best_base.pth',self.reference['identity'] if self.reference else self.identity)
+        if self.reference and base['dep']['hash']!=self.reference['decoder']:
+            raise ValueError('Calibration differs from the paired source')
         restore_task(model,base['model'])
         model.requires_grad_(False).eval().zero_grad(set_to_none=True)
         before = frozen_fingerprint(model)
@@ -295,14 +325,14 @@ class Experiment:
             return
         log(self.root,'base_locked',selected=base['score']['tag'],model=before,decoder=base['dep']['hash'])
         seed_all(self.seed+2600)
-        policy = ActivePolicy(model.foundation.predicate_head.names,self.cfg,self.opt).cuda()
+        policy = build_policy(model.foundation.predicate_head.names,self.cfg,self.opt).cuda()
         dep = device_copy(base['dep'])
         self.verify_zero(model,policy,dep)
         self.heads(model,policy,dep,latest if latest and latest['stage']=='head' else None)
         if frozen_fingerprint(model)!=before:
             raise AssertionError('Frozen base drift')
         best = get_best(self.root,'best_complete.pth',self.identity)
-        if best['base_sha']!=file_sha256(self.root/'best_base.pth') or best['decoder']!=base['dep']['hash']:
+        if best['base_sha']!=file_sha256(self.base_dir/'best_base.pth') or best['decoder']!=base['dep']['hash']:
             raise RuntimeError('Selected policy belongs to another base or calibration')
         policy.load_state_dict(best['policy'],strict=True)
         policy.eval().requires_grad_(False)
@@ -327,7 +357,7 @@ class Experiment:
         changes = sum(audit['corrected'])+sum(audit['harmed'])
         active = purchased>0 and changes>0
         status = 'preflight' if self.smoke else ('active' if active else 'reader_inactive')
-        report = dict(identity=self.identity,selected=best['score']['tag'],score=audit,baseline=base['score'],
+        report = dict(identity=self.identity,selected=best['score']['tag'],score=audit,baseline=base['score'],reader_reference=self.reference,
                       base_digest=before,policy_digest=digest_state(best['policy']),reader_status=status,
                       purchased=purchased,changed=changes,targets_met=active and audit['controls']['target'])
         atomic(self.root/'FINISHED.json',report)
@@ -363,13 +393,14 @@ class Experiment:
 
     def heads(self,model,policy,dep,ck):
         best = -1.
+        schedule,enable,compute = (repair_learn.ORDER,repair_learn.activate,repair_learn.stage_loss) if 'repair' in self.opt else (ORDER,activate,stage_loss)
         if ck:
             policy.load_state_dict(ck['policy'])
             best = ck['best']
-        for stage_id,(t,stage) in enumerate(ORDER):
+        for stage_id,(t,stage) in enumerate(schedule):
             if ck and stage_id<ck['stage_id']:
                 continue
-            params = activate(policy,t,stage)
+            params = enable(policy,t,stage)
             optim = torch.optim.AdamW(params,lr=self.opt['head_lr'],weight_decay=.01)
             epochs = (2 if stage in ('proposal','approval') else 1) if self.smoke else self.opt['head_epochs'][stage]
             epoch,offset = 1,0
@@ -379,7 +410,7 @@ class Experiment:
                 restore_rng_state(ck['rng'])
                 epoch,offset,support = ck['epoch'],ck['offset'],ck['support']
                 counters = ck['counters']
-            role = 'proposal' if stage=='predict' else stage
+            role = {'predict':'proposal','warm':'route'}.get(stage,stage)
             tag = 'read%d_%s'%(t+1,stage)
             base_hash = frozen_fingerprint(model)
             log(self.root,'stage_begin',stage=tag,subset=role,trainable=sum(p.numel() for p in params),
@@ -397,7 +428,9 @@ class Experiment:
                     y = truth(batch)
                     src = [self.sources[prefix(n)] for n in cpu['file_name']]
                     optim.zero_grad(set_to_none=True)
-                    loss,info,events = stage_loss(policy,s,dep['ref'],t,stage,y,torch.tensor(src,device='cuda'),epoch)
+                    if cpu['file_name']!=[self.ds.samples[i].file_name for i in order[offset:offset+len(src)]]:
+                        raise RuntimeError('Reader input order drift')
+                    loss,info,events = compute(policy,s,dep['ref'],t,stage,y,torch.tensor(src,device='cuda'),epoch)
                     if not torch.isfinite(loss):
                         raise FloatingPointError(tag)
                     loss.backward()
@@ -416,7 +449,8 @@ class Experiment:
                         counters['updates'] = counters.get('updates',0)+1
                     else:
                         counters['skipped_empty'] = counters.get('skipped_empty',0)+1
-                    for key in ('pairs','wins','sign_wins','reused','possible','changed','reachable','paid','exposed'):
+                    for key in ('pairs','wins','sign_wins','reused','possible','changed','reachable','paid','exposed',
+                                'address_pairs','address_wins','act_changed','exp_changed','feedback_changes'):
                         if key in info:
                             counters[key] = counters.get(key,0)+int(info[key])
                     for key in ('crossing','approved','undo','unsupported','rejected_risk'):
@@ -437,6 +471,8 @@ class Experiment:
                     del s,events,loss,info,batch
                     if offset%(self.batch*self.opt['checkpoint_interval'])==0 or offset==len(order):
                         checkpoint()
+                if offset!=len(order) or len(set(order))!=len(order):
+                    raise RuntimeError('Incomplete or duplicated reader training at '+tag)
                 if not counters.get('updates'):
                     raise RuntimeError('No effective supervision for whole epoch: '+tag)
                 if stage=='approval':
@@ -445,21 +481,27 @@ class Experiment:
                     risk.support.copy_(counts)
                     risk.shadow.support.copy_(counts)
                     log(self.root,'direction_support',step=t,eligible=(counts.amin(-1)>=self.opt['min_support']).sum(),counts=counts)
-                complete = stage_id==len(ORDER)-1
-                log(self.root,'stage_summary',stage=tag,epoch=epoch,counters=counters)
+                complete = stage_id==len(schedule)-1
+                log(self.root,'stage_summary',stage=tag,epoch=epoch,counters=counters,images=offset,order=object_sha256(order))
                 score = evaluate(model,policy,dep,self.test_ld,self.root,tag+'_%02d'%epoch,
                                  probe=None if complete else (t,stage))
+                if self.reference:
+                    src = self.base_dir/'test/base_avg04_08.npz'
+                    if file_sha256(src)!=self.reference['table_sha']:
+                        raise ValueError('Reference table changed')
+                    n = verify_replay(src,self.root/'test'/(score['tag']+'.npz'),len(self.test_ld.dataset))
+                    log(self.root,'exact_reference_replay',rows=n,tag=score['tag'])
                 if complete and score['joint']>best:
                     best = score['joint']
                     atomic(self.root/'best_complete.pth',dict(identity=self.identity,policy=policy.state_dict(),
-                        score=score,base_sha=file_sha256(self.root/'best_base.pth'),decoder=dep['hash']))
+                        score=score,base_sha=file_sha256(self.base_dir/'best_base.pth'),decoder=dep['hash']))
                     log(self.root,'complete_best',tag=score['tag'],joint=best)
                 epoch,offset,counters = epoch+1,0,{}
                 checkpoint()
             if frozen_fingerprint(model)!=base_hash:
                 raise AssertionError('Base changed during '+tag)
             atomic(self.root/(tag+'_COMPLETE.json'),dict(identity=self.identity,stage_id=stage_id,
-                head=digest_state(getattr(policy.steps[t],stage).state_dict()),base=base_hash))
+                head=digest_state(getattr(policy.steps[t],'route' if stage=='warm' else stage).state_dict()),base=base_hash))
             ck = None
 
 
@@ -471,9 +513,14 @@ def main():
     parser.add_argument('--seed-index',type=int,default=0,choices=(0,1,2))
     parser.add_argument('--commit',default='preflight')
     parser.add_argument('--comparator',action='store_true')
+    parser.add_argument('--repair',action='store_true')
+    parser.add_argument('--reader-base',type=Path,help='Paired read-head retraining only; not a fresh base run')
     parser.add_argument('--smoke',action='store_true')
     parser.add_argument('--resume',action='store_true')
     args = parser.parse_args()
+    if args.reader_base and (not args.repair or args.comparator or args.root.resolve()==args.reader_base.resolve()
+                             or args.reader_base.resolve() in args.root.resolve().parents):
+        parser.error('Use --repair with a distinct output tree and no --comparator')
     args.root.mkdir(parents=True,exist_ok=True)
     if args.smoke and args.comparator:
         raise ValueError('The smoke gate requires all stages')
@@ -489,6 +536,7 @@ def main():
             if args.smoke:
                 evidence = verify_preflight(args.root)
                 atomic(args.gate,dict(source=run.source,speed=run.speedsig,passed=True,identity=run.identity,
+                                      reader_reference=run.reference,repair=args.repair,
                                       root=str(args.root.resolve()),evidence=evidence,commit=args.commit))
                 print('CI26_PREFLIGHT_PASS',args.commit,run.source,flush=True)
         except BaseException:

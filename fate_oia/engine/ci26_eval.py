@@ -12,6 +12,7 @@ from fate_oia.engine.ci26_audit import replay_arms
 from fate_oia.engine.ci26_base import prefix, move, truth, log, atomic, object_sha256
 from fate_oia.engine.ci26_deploy import views, metrics, NAMES, device_copy
 from fate_oia.models.ci26_policy import utility, start, choose
+from fate_oia.models.ci26_repair import valid_channels
 from fate_oia.utils.aie_joint_source import audit_links, path_effects
 
 
@@ -42,6 +43,15 @@ def trace_table(s,trace,y,ref):
                       scale_mean=obs['sigma'][:,0].mean(-1),navigation=active & ~d['approved'][:,0].any(1)&~d['undo'][:,0],
                       charged=active.long()*30,unique=active.long()*(30-15*ins['overlap'][:,0]),
                       accepted=d['approved'][:,0].sum(-1))
+        if 'sites' in ins:
+            sites = ins['sites'][:,0]
+            cells = (sites[...,None]+sites.new_tensor([0,-1,1,-80,80])).flatten(1)
+            if ((cells//80//5*16+cells%80//5)!=ins['centers'][:,0].repeat_interleave(5,1)).any():
+                raise ValueError('A refined footprint left its declared block')
+            fields.update(sites=sites,footprint=cells)
+            if i:
+                reused = (cells[:,:,None]==records['r0_footprint'][:,None]).any(-1).sum(-1)
+                fields['unique'] = active.long()*(30-3*reused)
         prev = (r['before']['p']>=s['tau']).float()
         delta = (r['after']['p']>=s['tau']).float()-prev
         terminal = (trace[-1]['after']['p']>=s['tau']).float()-prev
@@ -69,7 +79,7 @@ def stage_probe(policy,s,ref,stage,offset):
         inst = probe(state,0)
         state,_ = policy.perform(s,state,0,inst,inst['legal'][:,0],ref)
     ins = probe(state,t)
-    if name=='route':
+    if name in ('warm','route'):
         ins,active,_ = policy.select(s,state,t,ref)
     else:
         active = ins['legal'][:,0]
@@ -77,13 +87,13 @@ def stage_probe(policy,s,ref,stage,offset):
     eligible = ins['permission'][:,0]&active[:,None]
     proposed = state['z']+obs['proposal'][:,0]
     crosses = ((proposed.sigmoid()>=s['tau'])!=(state['p']>=s['tau']))&eligible
-    dims = (torch.arange(192,device=active.device)<160)|ins['op'].bool()
+    dims = valid_channels(ins['op'][:,0],obs['values'].size(-1))
     err = (obs['values'][:,0]-obs['mu'][:,0]).square().mean(1)
     out = dict(probe_index=ins['index'][:,0],probe_active=active,
                probe_mse=(err*dims).sum(1)/dims.sum(1),probe_rms=obs['e'][:,0].square().mean(-1).sqrt())
     if name!='predict':
         out.update(probe_crossings=crosses.sum(1),probe_proposal=obs['proposal'][:,0])
-    if name in ('approval','route'):
+    if name in ('approval','warm','route'):
         d = policy.approve(s,state,t,ins,obs,ref)
         out.update(probe_approved=d['approved'][:,0].sum(1),probe_p=d['p'][:,0],probe_undo=d['undo'][:,0])
     return out
@@ -248,6 +258,24 @@ def conditional_report(data,tau):
     return report
 
 
+def paired_proposals(data):
+    mask = data['pair_eligible']
+    idx = data['labels'][mask]
+    if idx.size and not ((idx[:,0]>=0)&(idx[:,0]<4)&(idx[:,1]>=4)&(idx[:,1]<25)).all():
+        raise ValueError('Not a cross-task pair')
+    direction = 2.*np.take_along_axis(data['y'][mask],idx,1)-1.
+    observed = data['pair_actual'][mask]*direction
+    substitute = data['pair_control'][mask]*direction
+    effect = observed-substitute
+    wins = (observed>0).all(1)
+    beats = (effect>0).all(1)
+    return dict(eligible=int(mask.sum()),both_granted=int(data['pair_granted'][mask].sum()),
+                both_approved=int(data['pair_accepted'][mask].sum()),both_point_to_truth=int(wins.sum()),
+                both_beat_control=int(beats.sum()),both_conditions=int((beats&wins).sum()),
+                mean_signed_advantage=effect.mean(0).tolist() if len(effect) else None,
+                interpretation='preapproval directional test, not evidence of shared final decisions')
+
+
 def summarize(data,names,tau,root,opt):
     arms = {k[4:]:v for k,v in data.items() if k.startswith('arm_')}
     y = data['y']
@@ -294,5 +322,7 @@ def summarize(data,names,tau,root,opt):
                   min(intervals['zero']['interval975'][0])>0 and y.any(0).all()),
                   target=all(stats['live'][k]>=g for k,g in zip(NAMES,opt['targets'])),
                   unique_prefixes=len(ix),test_selected=True)
+    if 'pair_eligible' in data:
+        report['first_proposal_diagnostic'] = paired_proposals(data)
     atomic(root/'interventions.json',report)
     return dict(target=report['target'],delta=diff,macro_screen=report['macro_screen'])

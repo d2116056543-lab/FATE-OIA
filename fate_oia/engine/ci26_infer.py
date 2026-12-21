@@ -7,7 +7,7 @@ import torch
 from PIL import Image
 from fate_oia.engine.ci26_base import load, make_base, restore_task, file_sha256
 from fate_oia.engine.ci26_deploy import device_copy, views
-from fate_oia.models.ci26_policy import ActivePolicy
+from fate_oia.models.ci26_repair import build_policy
 from fate_oia.transforms import AspectRatioLetterboxTransform
 
 
@@ -20,7 +20,7 @@ def restore(package,backbone=None):
     cfg['backbone']['pretrained_weights']=str(path)
     model = make_base(cfg,opt)
     restore_task(model,ck['model'])
-    policy = ActivePolicy(model.foundation.predicate_head.names,cfg,opt).cuda()
+    policy = build_policy(model.foundation.predicate_head.names,cfg,opt).cuda()
     policy.load_state_dict(ck['policy'],strict=True)
     return model.eval().requires_grad_(False),policy.eval().requires_grad_(False),device_copy(ck['dep'])
 
@@ -35,6 +35,8 @@ def infer(deployed,images):
         prefix = 'read%d_'%(t+1)
         for key in ('question','centers','op','partner','permission'):
             result[prefix+key] = step['ins'][key][:,0]
+        if 'sites' in step['ins']:
+            result[prefix+'sites'] = step['ins']['sites'][:,0]
         for key in ('approved','undo','increment'):
             result[prefix+key] = step['decision'][key][:,0]
         result[prefix+'purchased'] = step['obs']['active'][:,0]
