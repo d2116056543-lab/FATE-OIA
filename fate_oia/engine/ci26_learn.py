@@ -86,6 +86,9 @@ def prefix_state(policy,s,ref):
     explore = torch.rand_like(probability)<probability
     idx = torch.randint(menu['index'].size(1),first['index'].shape,device=go.device)
     random = choose(menu,idx)
+    if policy.reserve:
+        # Exploration changes which evidence is bought, never its authorization rules.
+        random['permission'] = take(policy.price(s,st,0,menu,ref)['grant'],idx)
     inst = {k:torch.where(explore.view(-1,*[1]*(v.ndim-1)),random[k],v) for k,v in first.items()}
     mass = probability/float(menu['index'].size(1))
     exact = (inst['index']==first['index']).squeeze(1) & (inst['permission']==first['permission']).all((1,2))
@@ -287,11 +290,19 @@ def stage_loss(policy,s,ref,t,stage,y,source,turn,offsets=None):
     st,history = prefix_state(policy,s,ref) if t else (start(s),{})
     menu = policy.menu(s,st,t)
     common = dict(**history,spent=st['spent'],history=st['h'],margin=margin(s,st))
+    if 'reserve' in st:
+        common['first_held'] = st['reserve']
     if stage=='route' and t==0:
         loss,info,events = continuation_loss(policy,s,st,ref,menu,y)
         return loss,info,dict(**common,**events)
     legal = menu['legal']
     obs = policy.observe(s,st,t,menu,legal)
+    if policy.reserve and t:
+        standalone = obs['standalone']
+        def flipped(delta):
+            return ((st['z'][:,None]+delta).sigmoid()>=s['tau'])!=(st['p']>=s['tau'])[:,None]
+        common.update(standalone=standalone,used_credit=obs['used_credit'],
+                      extra_cross=flipped(obs['proposal'])&~flipped(standalone)&(obs['used_credit']!=0))
     common.update(prob=legal.float(),index=menu['index'],centers=menu['centers'],sites=menu['sites'],legal=legal,
                   permission=menu['permission'],proposal=obs['proposal'],e_rms=obs['e'].square().mean(-1).sqrt(),
                   sigma=obs['sigma'].mean(-1))

@@ -10,6 +10,7 @@ from .ci26_policy import (ActivePolicy, Proposal, Nominate, choose, expand, take
                           margin, gain_terms, utility, reduce_gain, innovation, rank)
 from .ci26_scene import WIDTH, KEYS, DETAIL, HIST, refine
 from .ci26_semantics import bind_reader, orient
+from .ci26_reserve import available, corroborate, weak
 
 
 def valid_channels(op,width,mode='live'):
@@ -196,7 +197,7 @@ class HurdleRoute(nn.Module):
             nn.init.zeros_(self.navigation[-1].weight)
             nn.init.zeros_(self.navigation[-1].bias)
 
-    def forward(self,ins,dist,side,pi,edited,scale):
+    def forward(self,ins,dist,side,pi,edited,scale,credit=None):
         x = torch.cat((ins['query'],ins['interaction'],ins['margin'][...,None].tanh(),
             ins['margin'][...,None].abs().clamp_max(3),ins['op'][...,None].float(),
             ins['overlap'][...,None].float(),ins['remaining'][...,None]),-1)
@@ -210,7 +211,12 @@ class HurdleRoute(nn.Module):
         if self.taskwise:
             reach = reach + challenge
         # A Laplace reference envelope is a trainable offset, not a hard eligibility rule.
-        reach = reach - torch.where(edited,torch.zeros_like(ratio),ratio)[:,None,:,None]
+        gap = torch.where(edited,torch.zeros_like(ratio),ratio)[:,None]
+        if credit is not None:
+            # A second purchase can cover the remaining distance only on a fresh support.
+            smaller = ((dist[:,None]+credit).abs()/scale).clamp_max(12.)
+            gap = torch.where((credit*dist[:,None]<0)&~edited[:,None],smaller,gap)
+        reach = reach - gap[...,None]
         return h,reach,allow,challenge
 
 
@@ -221,6 +227,7 @@ class ConditionalReader(ActivePolicy):
         if self.repair.get('semantic_arm'):
             bind_reader(self.reader,self.repair['semantic_arm'])
         self.taskwise = self.repair.get('taskwise',False)
+        self.reserve = self.repair.get('reserve',False)
         self.reader.wide = self.repair.get('full_layer',False)
         for t,step in enumerate(self.steps):
             step.proposal = ContrastWriter(opt['beta'],self.repair.get('label_prior',False))
@@ -266,13 +273,26 @@ class ConditionalReader(ActivePolicy):
         else:
             d,content = step.proposal(e,ins)
         d = d.masked_fill(((s['p0']==0)|(s['p0']==1))[:,None],0)
-        return dict(values=values,mu=mu,sigma=sigma,e=e,proposal=d,content=content,active=active)
+        row = dict(values=values,mu=mu,sigma=sigma,e=e,proposal=d,content=content,active=active)
+        if self.reserve:
+            side = (st['p']>=s['tau']).long()
+            ix = torch.arange(25,device=side.device)
+            support = step.approval.support[ix,side].amin(-1)>=self.opt['min_support']
+            can_hold = mode not in ('state_only','no_content','no_reserve')
+            keep = weak(s,st,ins,d,active,support) if can_hold and not t else torch.zeros_like(d)
+            credit = available(st,ins) if can_hold and t and 'reserve' in st else torch.zeros_like(d)
+            effective = corroborate(d,credit,step.proposal.beta)
+            row.update(standalone=d,held=keep,credit=credit,proposal=effective,used_credit=effective-d)
+        return row
 
     def advance(self,st,ins,obs,decision):
         out = super().advance(st,ins,dict(obs,e=obs['e'][...,:DETAIL]),decision)
         # Carry the actual task-trained content, not just the address or a random sketch.
         h = F.layer_norm(obs['content'][:,0],(WIDTH,)) + .25*ins['interaction'][:,0]
         out['h'] = torch.where(obs['active'][:,0,None],h.tanh(),st['h'])
+        if self.reserve:
+            # This is not a change to z or p. A rejected crossing is never deferred.
+            out['reserve'] = obs['held'][:,0].detach()
         return out
 
     def price(self,s,st,t,ins,ref):
@@ -287,7 +307,8 @@ class ConditionalReader(ActivePolicy):
         direct = accessible | rollback[:,None]
         pi = step.approval.before(s,st).sigmoid()
         scale = ((route.scale_sum+.1)/(route.scale_count+1)).clamp(self.repair['min_scale'],self.repair['max_scale'])
-        h,cross,allow,soft = route(ins,margin(s,st),side,pi,edited,scale)
+        credit = available(st,ins) if self.reserve and t and 'reserve' in st else None
+        h,cross,allow,soft = route(ins,margin(s,st),side,pi,edited,scale,credit)
         g = cross.sigmoid()*allow.sigmoid()*direct[...,None]
         rate,sel = gain_terms(side[:,None],pi[:,None],g)
         qty = utility(rate,pi[:,None],ref)

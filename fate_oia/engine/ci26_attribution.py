@@ -84,6 +84,13 @@ def collect(deployed, images, *, scene=None):
     first = a['after']
     rows = dict(orig=st['p'],first=first['p'],live=last['p'],spent=last['spent'],
                 pregrant=a['price']['planned_permission'],grant=a['ins']['permission'][:,0])
+    if getattr(policy,'reserve',False):
+        rows['no_reserve'] = content_control(policy,s,st,ref,(a,b),'no_reserve')
+        rows['no_reserve_free'] = policy(s,ref,mode='no_reserve')[0]['p']
+        rows['held'] = a['obs']['held'][:,0]!=0
+        rows['eligible_credit'] = (b['obs']['credit'][:,0]!=0)&b['obs']['active']
+        rows['used_credit'] = b['obs']['used_credit'][:,0]!=0
+        rows['credited_write'] = rows['used_credit']&b['decision']['approved'][:,0]
     if policy.opt['repair'].get('full_layer'):
         net,index,short = price_control(policy,s,st,ref)
         rows.update(net=net['p'],net_reads=net['spent'],
@@ -145,6 +152,12 @@ def report(data,tau):
     base = data['orig']>=tau
     result = dict(n=len(y),read_hist=np.bincount(data['spent'],minlength=3).tolist(),
                   myopic_reads=int(data['myopic_spent'].sum()),metrics={},diagnostics={})
+    if 'held' in data:
+        result['reserve'] = {k:[int(data[k][:,:4].sum()),int(data[k][:,4:].sum())]
+                             for k in ('held','eligible_credit','used_credit','credited_write')}
+        for mode in ('no_reserve','no_reserve_free'):
+            result['metrics'][mode] = score(y,base,data[mode]>=tau)
+            result['reserve'][mode] = score(y,data[mode]>=tau,data['live']>=tau)
     for mode in ('first','live','second_write_only','second_undo_only','a_moved','b_moved',
                  'a_no_pregrant','b_no_pregrant','myopic'):
         result['metrics'][mode] = score(y,base,data[mode]>=tau)

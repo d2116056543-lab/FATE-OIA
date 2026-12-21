@@ -143,6 +143,7 @@ def run(trial,source,dest,*,combined=False,previous=None):
         result['attribution'] = report(data,tau)
         modes = ['live','orig','first','myopic','displaced','unconditional','block_center','compressed',
                  'ctrl_preplanned','ctrl_wrong_feedback','ctrl_state_only','ctrl_wrong_sign']
+        modes.extend(k for k in ('no_reserve','no_reserve_free') if k in data)
         if old is not None:
             with np.load(previous/'test/audit_best.npz',allow_pickle=False) as d:
                 k = len(d['names'])

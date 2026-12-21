@@ -120,7 +120,8 @@ def replay_arms(model,policy,s,dep,end,trace,names=None):
     def swap_history(s2,st,t,ins,on,price):
         if not t:
             return first(s2,st,t,ins,on,price)
-        mixed = dict(st,h=st['h'][donors])
+        from fate_oia.models.ci26_reserve import control_state
+        mixed = control_state(dict(st,h=st['h'][donors]),'wrong_feedback',donors)
         new,go,_ = policy.select(s2,mixed,t,ref,force=end['spent']>1)
         return policy.rebind(s2,st,t,new),go,None
     result = {'live':end['p'],'zero':s['p0'],'one':a['after']['p']}
@@ -157,7 +158,11 @@ def replay_arms(model,policy,s,dep,end,trace,names=None):
         add('compressed',mode='compressed',override=locked,counts=end['spent'])
     add('wrong_question',override=wrong,counts=end['spent'])
     add('matched_wrong_address',override=swap_address,counts=end['spent'])
-    add('matched_wrong_history',override=swap_history,counts=end['spent'])
+    add('matched_wrong_history',override=swap_history,counts=end['spent'],
+        mode='no_reserve' if getattr(policy,'reserve',False) else 'live')
+    if getattr(policy,'reserve',False):
+        add('no_reserve',mode='no_reserve',override=locked,counts=end['spent'])
+        add('no_reserve_free',mode='no_reserve')
     donor_valid = valid_donor & (costs['matched_wrong_address']==end['spent'])
     donor_valid &= (aa!=aa[donors]).any(1)
     wrong_path = add('wrong_content',override=content,counts=end['spent'])

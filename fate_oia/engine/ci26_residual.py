@@ -10,6 +10,7 @@ from fate_oia.engine.ci26_learn import balanced
 from fate_oia.engine.ci26_losses import masked_mean
 from fate_oia.models.ci26_policy import margin, take
 from fate_oia.models.ci26_repair import valid_channels
+from fate_oia.models.ci26_reserve import corroborate
 
 
 class FoldReference:
@@ -71,6 +72,8 @@ def swap_loss(proposal,menu,obs,dist,y,source,radius):
     use = feasible.any(1)
     swapped_e = obs['e'][donor,torch.arange(m,device=y.device)]
     swapped,_ = proposal(swapped_e,menu)
+    if 'credit' in obs:
+        swapped = corroborate(swapped,obs['credit'],proposal.beta)
     direction = 2*take(y,j)-1
     diff = direction*(obs['proposal']-swapped).gather(-1,j[...,None]).squeeze(-1)
     weights = use.unflatten(1,(25,4)).transpose(1,2)
@@ -102,7 +105,9 @@ def proposal_loss(policy,s,st,t,menu,obs,y,source,params,turn,aligning):
     with torch.no_grad():
         # Hold keys and instruction fixed: only the purchased content is displaced.
         values = policy.reader.purchase(s,cells,menu['op'],valid,sites=sites)
-        moved = policy.observe(s,st,t,menu,valid,values=values)['proposal']
+        # A control moved onto the previous support cannot claim independent evidence.
+        displaced = dict(menu,centers=cells,sites=sites) if policy.reserve else menu
+        moved = policy.observe(s,st,t,displaced,valid,values=values)['proposal']
         benefit = bce(moved)-actual
     gap = balanced(bce(d-moved),weight*valid[...,None])
     j = menu['question']

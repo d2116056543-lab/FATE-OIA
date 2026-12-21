@@ -444,16 +444,21 @@ class ActivePolicy(nn.Module):
         for t in range(budget):
             address_state = st
             if t and mode in ('preplanned','wrong_feedback','no_feedback'):
+                from .ci26_reserve import control_state
                 if mode == 'wrong_feedback':
                     address_state = dict(st,h=st['h'].roll(1,0))
                 else:
                     address_state = dict(st,h=torch.zeros_like(st['h']))
                     if mode=='preplanned':
                         address_state.update(p=s['p0'],z=st['z0'])
+                address_state = control_state(address_state,mode)
             inst,act,pred = self.select(s,address_state,t,ref,mode,None if counts is None else counts>t)
             if t and counts is None:
                 act &= ~trace[0]['price']['commit_one']
             if address_state is not st:
+                if 'reserve' in st:
+                    # A mismatched history can steer the next address, never grant another image a write.
+                    st = control_state(st,'no_feedback')
                 inst = self.rebind(s,st,t,inst,mode)
             values = None
             if override:

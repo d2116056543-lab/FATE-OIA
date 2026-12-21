@@ -115,8 +115,10 @@ def replay_future(policy,s,st,ref,ins,active):
     now,first = policy.perform(s,st,0,ins,active,ref)
     after,go,_ = policy.select(s,now,1,ref)
     end,second = policy.perform(s,now,1,after,go,ref)
-    pre = policy.rebind(s,now,1,pre)
-    alternative,pre_record = policy.perform(s,now,1,pre,go,ref)
+    from fate_oia.models.ci26_reserve import control_state
+    no_feedback = control_state(now,'preplanned')
+    pre = policy.rebind(s,no_feedback,1,pre)
+    alternative,pre_record = policy.perform(s,no_feedback,1,pre,go,ref,mode='preplanned')
     return end,alternative,first,second,pre_record
 
 

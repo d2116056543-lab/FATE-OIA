@@ -30,7 +30,7 @@ from fate_oia.engine import ci26_learn as repair_learn
 
 TESTS = ['tests/test_'+name+'.py' for name in ('ci26','ci26_repair','ci26_ceiling','ci26_gate_flow',
          'ci26_anchor','ci26_increment','ci26_residual','ci26_reuse','ci26_opportunity','ci26_console',
-         'ci26_conditional','ci26_semantics','aie_cf_fixture','aie_cf_pairs',
+         'ci26_conditional','ci26_semantics','ci26_reserve','aie_cf_fixture','aie_cf_pairs',
          'aie_numeric_gate','aie_joint_source','vetra_tta_combo_calibrator','aie_action_to_reason_firewall',
          'aie_test_forward_rgb_only','aie_dino_frozen','aie_counterfactual_no_dino_rerun',
          'aie_deformable_reread','aie_foundation_equivalence','aie_accumulation_tail_flush',
@@ -122,6 +122,8 @@ class Experiment:
             opt['repair'] = replay.load_config('configs/ci26_repair.yaml')
             if args.residual:
                 opt['repair'].update(replay.load_config('configs/ci26_residual.yaml'))
+            if args.reserve:
+                opt['repair']['reserve'] = True
             opt['head_epochs'] = opt['repair']['epochs']
             opt['cost_per_read'] = opt['repair']['read_fee']
             if not math.isfinite(opt['cost_per_read']) or opt['cost_per_read']<=0:
@@ -147,10 +149,11 @@ class Experiment:
         if args.reader_base:
             self.reference = bind_source(self.base_dir,object_sha256(manifest),self.seed,opt)
         if not self.smoke and (gate.get('reader_reference') != self.reference or gate.get('repair',False) != args.repair
-                               or gate.get('residual',False) != args.residual):
+                               or gate.get('residual',False) != args.residual
+                               or gate.get('reserve',False) != args.reserve):
             raise RuntimeError('Reference/repair mode differs from preflight')
         self.identity = object_sha256([self.source,manifest,self.seed,self.smoke,self.batch,self.accum,
-                                      file_sha256(args.speed),args.comparator,self.reference,args.repair,args.residual])
+                                      file_sha256(args.speed),args.comparator,self.reference,args.repair,args.residual,args.reserve])
         self.comparator = args.comparator
         self.latest = self.root/'checkpoint_latest.pth'
         prior = self.root/'manifest.json'
@@ -468,9 +471,15 @@ class Experiment:
                                 'address_pairs','address_wins','action_pairs','action_wins','act_changed','exp_changed','feedback_changes'):
                         if key in info:
                             counters[key] = counters.get(key,0)+int(info[key])
-                    for key in ('crossing','approved','undo','unsupported','rejected_risk'):
+                    for key in ('crossing','approved','undo','unsupported','rejected_risk','extra_cross'):
                         if key in events:
                             counters[key] = counters.get(key,0)+int(events[key].sum())
+                    for key in ('first_held','used_credit'):
+                        if key in events:
+                            counters[key] = counters.get(key,0)+int((events[key]!=0).sum())
+                    if 'extra_cross' in events and 'approved' in events:
+                        extra = events['extra_cross'] & events['approved']
+                        counters['extra_approved'] = counters.get('extra_approved',0)+int(extra.sum())
                     if stage=='approval':
                         side = events['direction'].long().cpu()
                         gold = y.long().cpu()
@@ -532,12 +541,15 @@ def main():
     parser.add_argument('--comparator',action='store_true')
     parser.add_argument('--repair',action='store_true')
     parser.add_argument('--residual',action='store_true',help='Train source-held-out residual writer on frozen addresses')
+    parser.add_argument('--reserve',action='store_true',help='Corroborate first-read subthreshold evidence on disjoint supports')
     parser.add_argument('--reader-base',type=Path,help='Paired read-head retraining only; not a fresh base run')
     parser.add_argument('--smoke',action='store_true')
     parser.add_argument('--resume',action='store_true')
     args = parser.parse_args()
     if args.residual and not args.repair:
         parser.error('--residual requires --repair')
+    if args.reserve and not args.residual:
+        parser.error('--reserve requires --repair --residual')
     if args.reader_base and (not args.repair or args.comparator or args.root.resolve()==args.reader_base.resolve()
                              or args.reader_base.resolve() in args.root.resolve().parents):
         parser.error('Use --repair with a distinct output tree and no --comparator')
@@ -556,7 +568,7 @@ def main():
             if args.smoke:
                 evidence = verify_preflight(args.root)
                 atomic(args.gate,dict(source=run.source,speed=run.speedsig,passed=True,identity=run.identity,
-                                      reader_reference=run.reference,repair=args.repair,residual=args.residual,
+                                      reader_reference=run.reference,repair=args.repair,residual=args.residual,reserve=args.reserve,
                                       root=str(args.root.resolve()),evidence=evidence,commit=args.commit))
                 console('CI26_PREFLIGHT_PASS',args.commit,run.source)
         except BaseException:

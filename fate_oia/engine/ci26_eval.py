@@ -37,6 +37,7 @@ def trace_table(s,trace,y,ref):
         fields = {k:ins[k][:,0] for k in ('index','question','partner','centers','op','permission','overlap','source','score')}
         fields.update({k:d[k][:,0] for k in ('pi','approved','undo','increment','p')})
         fields.update({k:obs[k][:,0] for k in ('proposal','active')})
+        fields.update({k:obs[k][:,0] for k in ('standalone','credit','used_credit','held') if k in obs})
         fields.update(price)
         fields.update(h=r['before']['h'],margin=r['before']['z']-torch.logit(s['tau']),
                       innovation_rms=obs['e'][:,0].square().mean(-1).sqrt(),
