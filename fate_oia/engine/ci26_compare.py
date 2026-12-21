@@ -11,6 +11,7 @@ from fate_oia.engine.ci26_base import atomic,file_sha256,loader,replay,truth,pre
 from fate_oia.engine.ci26_bench import setup
 from fate_oia.engine.ci26_deploy import views,metrics,NAMES
 from fate_oia.engine.ci26_infer import restore
+from fate_oia.engine.ci26_funnel import hurdles, summarize as summarize_funnel
 from fate_oia.engine.ci26_probe import counts
 from fate_oia.models.ci26_policy import start,margin
 
@@ -133,6 +134,7 @@ def batch_stats(deployed,images,*,scene=None):
         proposed=a['obs']['proposal'][:,0],first_approved=a['decision']['approved'][:,0],
         second_approved=b['decision']['approved'][:,0],rollback=b['decision']['undo'][:,0])
     rows.update(paid_assessment(policy,s,st,ref,a))
+    rows.update(hurdles(base,near,crosses,menu['permission'],raw,allowed,first['p']>=cut,live['p']>=cut,ref))
     if getattr(policy,'reserve',False):
         rows.update(reserve_paths(policy,s,ref,a,b))
     def lock_first(s2,state,t,ins,on,price):
@@ -228,6 +230,7 @@ def run(trial,source,dest,*,combined=False,previous=None):
                   model=file_sha256(trial/'deployment.pth'),read_hist=np.bincount(data['spent'],minlength=3).tolist(),
                   committed=int(data['committed'].sum()),rollback=int(data['rollback'].sum()),metrics={},coverage={})
     result['assessment'] = approval_audit(data,tau)
+    result['directional_funnel'] = summarize_funnel(data,tau)
     if combined:
         from fate_oia.engine.ci26_attribution import report
         from fate_oia.engine.ci26_eval import paired

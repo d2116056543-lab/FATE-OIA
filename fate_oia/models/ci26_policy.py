@@ -344,6 +344,11 @@ class ActivePolicy(nn.Module):
             pi = risk.before(s,st).sigmoid()[:,None].expand_as(obs['proposal'])
         else:
             pi = risk.after(s,st,ins,obs).sigmoid()
+        return self.adjudicate(s,st,ins,obs,ref,pi,risk,mode)
+
+    def adjudicate(self,s,st,ins,obs,ref,pi,risk,mode='live'):
+        if pi.shape!=obs['proposal'].shape:
+            raise ValueError('One posterior is required for each proposed label')
         b = (st['p']>=s['tau']).long()
         b0 = (s['p0']>=s['tau']).float()
         ix = torch.arange(25,device=b.device)
