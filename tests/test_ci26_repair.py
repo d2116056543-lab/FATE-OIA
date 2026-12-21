@@ -3,6 +3,33 @@ import pytest
 import numpy as np
 
 
+def test_net_choice_does_not_veto_an_affordable_one_read():
+    from fate_oia.engine.ci26_attribution import net_choice
+    g = torch.tensor([[[.004,0.,0.,0.],[.0041,0.,0.,0.],[.09,0.,-.02,0.]]])
+    fees = torch.tensor([[.0025,.0045,.0025]])
+    legal = torch.ones_like(fees,dtype=torch.bool)
+    idx,go = net_choice(g,legal,fees,torch.ones(4))
+    assert go.item() and idx.item()==0
+    assert not net_choice(g,legal,fees+.01,torch.ones(4))[1].item()
+    assert not net_choice(g,~legal,fees,torch.ones(4))[1].item()
+
+
+def test_locked_controls_only_change_bought_content_and_never_spend_more():
+    from fate_oia.engine.ci26_attribution import content_control, price_control
+    from fate_oia.models.ci26_policy import start
+    policy,s,_,ref = repair_fixture()
+    policy.navigation_ready.fill_(True)
+    st = start(s)
+    final,path = policy(s,ref,counts=torch.arange(6)%3)
+    assert torch.equal(content_control(policy,s,st,ref,path,'live'),final['p'])
+    assert torch.equal(content_control(policy,s,st,ref,path,'no_content'),s['p0'])
+    for mode in ('displaced','block_center','unconditional','compressed'):
+        p = content_control(policy,s,st,ref,path,mode)
+        assert torch.equal(p[::3],s['p0'][::3]) and torch.isfinite(p).all()
+    priced,_,_ = price_control(policy,s,st,ref)
+    assert priced['spent'].max()<=2
+
+
 def test_undo_and_new_decisions_are_disjoint():
     from fate_oia.engine.ci26_attribution import split_effects
     before = torch.tensor([[.9,.4],[.3,.7]])
