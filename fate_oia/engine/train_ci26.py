@@ -191,23 +191,26 @@ class Experiment:
                 if not batches:
                     raise RuntimeError('Truncated loader')
                 horizon = self.steps_per_epoch if self.smoke else self.total
+                # In preflight, visit an active CF point at the restart check, even on a longer smoke run.
+                schedule_step = max(update,math.ceil(horizon*cfg['counterfactual']['full_ratio'])) if self.smoke and update else update
                 if self.smoke and update==1:
                     replica = make_base(cfg,opt)
                     independent = BaseStep(cfg,opt,replica,self.seed,builder)
                     restored = get_best(self.root,self.latest,self.identity)
                     independent.restore(restored['training'])
-                    compare = independent.update(batches,update,horizon,force_cf=True)
+                    compare = independent.update(batches,schedule_step,horizon,force_cf=True)
                     expected = task_state(replica)
                     expected_rng = digest_state(capture_rng_state())
                     restore_rng_state(restored['training']['rng'])
                     del replica,independent,restored
-                info = step.update(batches,update,horizon,force_cf=self.smoke)
+                info = step.update(batches,schedule_step,horizon,force_cf=self.smoke)
                 if self.smoke and update==1:
                     actual = task_state(model)
                     max_error = max(float((actual[k].float()-v.float()).abs().max()) for k,v in expected.items() if v.numel())
                     if (max_error>1.e-4 or abs(info['loss']-compare['loss'])>1.e-5 or not info['cf_cases']
                             or info['schedule']['cf']<=0 or expected_rng!=digest_state(capture_rng_state())):
-                        raise AssertionError(('Next update replay or active CF failed', max_error))
+                        raise AssertionError(('Next update replay or active CF failed',max_error,info['schedule'],
+                                              len(info['cf_cases']),info['loss']-compare['loss']))
                     log(self.root,'resume_next_step',max_error=max_error,cf=info['schedule']['cf'],loss=info['loss'])
                     del expected,actual
                 if not math.isfinite(info['loss']):
