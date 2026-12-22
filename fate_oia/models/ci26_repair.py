@@ -180,13 +180,17 @@ class ContrastWriter(Proposal):
         self.norm = nn.LayerNorm(WIDTH,elementwise_affine=False)
         self.detail_weight = nn.Parameter(torch.zeros(25))
 
-    def forward(self,e,ins):
+    def factors(self,e,ins):
         x = torch.cat((ins['query'],ins['interaction']),-1)
         context = self.norm(self.mix(x))
         c = self.content(e)
-        gate = self.gate(torch.cat((self.amplitude(e.abs()),context),-1)).sigmoid()
+        gate = self.gate(torch.cat((self.amplitude(e.abs()),context),-1))
         signal = self.write(c*(1+context.tanh())) * (1+self.detail_weight.tanh())
-        return ins['permission']*self.beta*gate*signal.tanh(), c
+        return gate,signal,c
+
+    def forward(self,e,ins):
+        gate,signal,c = self.factors(e,ins)
+        return ins['permission']*self.beta*gate.sigmoid()*signal.tanh(), c
 
 
 class HurdleRoute(nn.Module):
@@ -318,6 +322,9 @@ class ConditionalReader(ActivePolicy):
         rollback = edited & (support|~edited).all(-1,keepdim=True)
         direct = accessible | rollback[:,None]
         pi = step.approval.before(s,st).sigmoid()
+        if self.repair.get('isolate_risk',False):
+            # Price is allowed to consume a probability, not to train it as a routing code.
+            pi = pi.detach()
         scale = ((route.scale_sum+.1)/(route.scale_count+1)).clamp(self.repair['min_scale'],self.repair['max_scale'])
         credit = available(st,ins) if self.reserve and t and 'reserve' in st else None
         h,cross,allow,soft = route(ins,margin(s,st),side,pi,edited,scale,credit)

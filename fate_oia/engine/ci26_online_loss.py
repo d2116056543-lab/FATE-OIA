@@ -27,6 +27,29 @@ def crossing_risk(delta, distance, truth, permission, beta, temperature):
     return risk, mass, wrong
 
 
+def factor_risk(gate, signal, distance, truth, permission, beta, temperature):
+    """Give a missed crossing gradients even when sigmoid(gate)*tanh(signal) is flat."""
+    side = distance >= 0
+    toward = (1 - 2*side.float())[:, None] * signal
+    gap = distance.abs()[:, None]
+    wrong = (side != truth.bool())[:, None]
+    valid = permission & (gap < beta)
+    # A symmetric feasible factor bound: beta * sqrt(r) * sqrt(r) = required shift.
+    # Leave half the remaining headroom near beta so targets have finite logits.
+    repair = gap + (.5*(beta-gap)).clamp(0, temperature)
+    safe = (gap-temperature).clamp_min(0)
+    required = torch.where(wrong, repair, safe)
+    bound = (required/beta).clamp(0, 1).sqrt().clamp(1.e-5, 1-1.e-5)
+    move = beta * gate.detach().sigmoid() * toward.detach().tanh()
+    needs_credit = valid & torch.where(wrong, move < repair, move > safe)
+    direction = torch.where(wrong, 1., -1.)
+    a = (direction*(torch.logit(bound)-gate)).relu()
+    b = (direction*(torch.atanh(bound)-toward)).relu()
+    zero = torch.zeros_like(gate)
+    loss = .5*(F.smooth_l1_loss(a,zero,reduction='none')+F.smooth_l1_loss(b,zero,reduction='none'))
+    return torch.where(needs_credit, loss, zero)
+
+
 def repair_loss(reader, s, st, t, menu, obs, y):
     part = reader.steps[t].proposal
     temp = reader.repair['tau_temperature']
@@ -59,7 +82,13 @@ def repair_loss(reader, s, st, t, menu, obs, y):
     rank, advantage = rank_locked(menu['address_logp'], alt['address_logp'], a, b, valid)
     direct, control = balance(factual), balance(readfree)
     loss = direct + control + reader.repair['advantage_weight'] * rank
-    return loss, dict(repair=direct, shadow=control, address=rank,
+    credit = reader.repair.get('factor_credit', 0.)
+    factor = direct.new_zeros(())
+    if credit:
+        gate, signal, _ = part.factors(obs['e'], menu)
+        factor = balance(factor_risk(gate, signal, dist, y, use, part.beta, temp))
+        loss = loss + credit * factor
+    return loss, dict(repair=direct, shadow=control, address=rank, factor=factor,
                       wins=((advantage > 0) & valid).sum(), pairs=((advantage != 0) & valid).sum(),
                       reachable=(w.bool() & wrong).any(1).sum())
 
