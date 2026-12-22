@@ -207,7 +207,7 @@ def truth(batch):
 
 
 class BaseStep:
-    def __init__(self, cfg, opt, model, seed, builder):
+    def __init__(self, cfg, opt, model, seed, builder, online=None):
         self.model, self.cfg, self.builder = model, cfg, builder
         self.joint = opt.get('joint_evidence',0.)
         self.grammar = replay.ACPRReasonGrammar(cfg['primary']['reason_grammar'])
@@ -218,13 +218,23 @@ class BaseStep:
         self.memory = {}
         self.optimizer = replay.build_optimizer(model, cfg)
         self.owners = replay.exact_owner_parameter_groups(model)
+        self.online = online
+        if online is not None:
+            if self.joint:
+                raise ValueError('Duplicate acquisition path')
+            online.register(self.optimizer, self.owners)
 
     def snapshot(self):
-        return dict(task=task_state(self.model), slots=self.slots.state_dict(), memory=self.memory,
-                    optimizer=self.optimizer.state_dict(), rng=capture_rng_state())
+        state = dict(task=task_state(self.model), slots=self.slots.state_dict(), memory=self.memory,
+                     optimizer=self.optimizer.state_dict(), rng=capture_rng_state())
+        if self.online is not None:
+            state['online'] = self.online.snapshot()
+        return state
 
     def restore(self, ck):
         restore_task(self.model, ck['task'])
+        if self.online is not None:
+            self.online.restore(ck['online'])
         self.optimizer.load_state_dict(ck['optimizer'])
         self.slots.restore(ck['slots'])
         self.memory = {k:v.cuda() for k,v in ck['memory'].items()}
@@ -238,6 +248,8 @@ class BaseStep:
         sched = replay.schedule_values(step, total, cfg)
         for group in optim.param_groups:
             group['lr'] = group['base_lr'] * sched['lr']
+        if self.online is not None:
+            self.online.begin(step, optim, sched)
         losses, cases, coverage = [], [], []
         joint_log = {}
         scales,cf_factor = window_weights([len(x['file_name']) for x in batches],cfg['training']['batch_size'])
@@ -247,8 +259,13 @@ class BaseStep:
             structured = self.builder.build(batch['file_name'], device=torch.device('cuda'))
             use_cf = ix+1 == len(batches) and (force_cf or (sched['cf'] > 0 and
                      (step+1) % cfg['counterfactual']['interval_optimizer_updates'] == 0))
+            # A no-grad flip must not seed the training autocast weight cache.
+            flip = None
+            if self.online is not None and self.online.plan['active']:
+                with torch.autocast('cuda', dtype=torch.bfloat16, cache_enabled=False):
+                    flip = self.online.flipped(model, batch, sched)
             with torch.autocast('cuda', dtype=torch.bfloat16):
-                model.action_evidence.ci26_trace = bool(self.joint)
+                model.action_evidence.ci26_trace = bool(self.joint) or self.online is not None
                 try:
                     out = model(batch['image'], action_scale=sched['action'], reason_scale=sched['reason'])
                 finally:
@@ -281,6 +298,19 @@ class BaseStep:
                             joint_log[key] = joint_log.get(key,0.)+value.float()*scales[ix]/len(batches)
                         joint_log['weight'] = factor
                         del extra,diag
+                if self.online is not None:
+                    with torch.autocast('cuda',enabled=False):
+                        extra, diag = self.online.loss(model, out, flip, truth(batch), step, ix,
+                                                       len(batches)/scales[0])
+                        loss = loss + extra
+                        for key, value in diag.items():
+                            if key.startswith('grad_') or key in ('nav','nav_paid','feedback_changes'):
+                                joint_log[key] = value
+                            elif key in ('would_buy','explored','on_policy_second','first_approved'):
+                                joint_log[key] = joint_log.get(key,0.) + value
+                            else:
+                                joint_log[key] = joint_log.get(key, 0.) + value * scales[ix]/len(batches)
+                        del extra, diag
                 loss = loss*scales[ix]
             replay.enqueue_reason_rank_memory(self.memory, out['reason_logits_final_train'], batch['reason'],
                 replay.reason_negative_weight(batch['reason'], confidence, cfg['counter_evidence']['zero_negative_floor']),
@@ -292,6 +322,8 @@ class BaseStep:
             if use_cf:
                 del fields
         replay.normalize_accumulated_gradients(model.parameters(), len(batches))
+        if self.online is not None:
+            self.online.finish(len(batches), joint_log)
         norms = {k:replay.gradient_norm(params) for k,params in self.owners.items()}
         if any(p.grad is not None for p in model.foundation.dino.parameters()):
             raise AssertionError('DINO gradient leak')

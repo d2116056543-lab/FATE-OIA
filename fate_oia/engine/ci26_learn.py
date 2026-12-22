@@ -145,11 +145,13 @@ def proposal_loss(policy,s,st,t,menu,obs,y,source,use):
                      address_wins=wins,address_pairs=pairs,**info)
 
 
-def approve_loss(policy,s,st,t,menu,obs,y,use):
+def approve_loss(policy,s,st,t,menu,obs,y,use,prior_rows=None):
     step = policy.steps[t]
     risk = step.approval
     pre,post = risk.before(s,st),risk.after(s,st,menu,obs)
-    shadow = policy.observe(s,st,t,menu,menu['legal'],'state_only')
+    # The assessor must not optimize the proposal used as its control.
+    with torch.no_grad():
+        shadow = policy.observe(s,st,t,menu,menu['legal'],'state_only')
     before = risk.shadow.before(s,st)
     after = risk.shadow.after(s,st,menu,shadow)
     target = y[:,None].expand_as(post)
@@ -161,9 +163,10 @@ def approve_loss(policy,s,st,t,menu,obs,y,use):
             # Emphasis is a function of the frozen proposal, never the label or its correctness.
             weights = use*(1.+policy.repair['crossing_weight']*crossing.float())
         return balanced(F.binary_cross_entropy_with_logits(z,target,reduction='none'),weights)
-    a = balanced(F.binary_cross_entropy_with_logits(pre,y,reduction='none'),torch.ones_like(y))
+    rows = torch.ones_like(y) if prior_rows is None else prior_rows[:,None].expand_as(y)
+    a = balanced(F.binary_cross_entropy_with_logits(pre,y,reduction='none'),rows)
     b = score(post,obs['proposal'])
-    control = score(after,shadow['proposal'])+balanced(F.binary_cross_entropy_with_logits(before,y,reduction='none'),torch.ones_like(y))
+    control = score(after,shadow['proposal'])+balanced(F.binary_cross_entropy_with_logits(before,y,reduction='none'),rows)
     with torch.no_grad():
         d = obs['proposal']
         step.route.scale_sum.add_((d.abs()*use).sum((0,1)))

@@ -390,7 +390,11 @@ class ConditionalReader(ActivePolicy):
             extended = cost*(1+price['more'].sigmoid())
             n = g.shape[1]
             both = torch.cat((g,price['gain']),1)
-            i,act = rank(both,legal.repeat(1,2),torch.cat((cost,extended),1),ref['priority'])
+            if self.repair.get('net_cost'):
+                from fate_oia.engine.ci26_attribution import net_choice
+                i,act = net_choice(both,legal.repeat(1,2),torch.cat((cost,extended),1),ref['priority'])
+            else:
+                i,act = rank(both,legal.repeat(1,2),torch.cat((cost,extended),1),ref['priority'])
             short = i<n
             i = i%n
             g = torch.where(short[:,None,None],g,price['gain'])
