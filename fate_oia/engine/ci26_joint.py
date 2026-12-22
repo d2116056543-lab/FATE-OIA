@@ -9,7 +9,7 @@ from fate_oia.engine.ci26_locked import locked_challenge
 from fate_oia.engine.ci26_losses import masked_mean
 from fate_oia.models.ci26_policy import choose, margin
 from fate_oia.models.ci26_repair import build_policy, valid_channels
-from fate_oia.models.ci26_scene import scene, start
+from fate_oia.models.ci26_scene import initial_state, scene
 
 
 def attach(model, cfg, opt):
@@ -82,7 +82,9 @@ def guided_loss(policy,s,st,t,y,turn):
 
 def coupled_loss(policy,s,y,turn):
     s = dict(s,p0=s['p0'].detach(),original=s['original'].detach())
-    st = start(s)
+    # Before calibration p0 is sigmoid(original). FP32 can round it to 1;
+    # inverting that probability would inject infinity into both ranking losses.
+    st = initial_state(s['p0'],s['original'].float())
     first,a,menu,obs = guided_loss(policy,s,st,0,y,turn)
     # No labels or unseen values choose the prefix. Withhold any written logits
     # until calibrated authorization exists. Only the purchased observation can

@@ -77,6 +77,34 @@ def test_two_stage_observation_reaches_maps_and_visual_content_not_initial_logit
     assert pol.steps[1].proposal.nominate.history.weight.grad.norm()>0
 
 
+def test_saturated_joint_actions_keep_both_reads_and_gradients_finite():
+    pol,s,y,_ = aligned()
+    z = s['original'].detach().clone().float()
+    z[0,:4] = torch.tensor([17.5857257843,-96.,18.,0.])
+    s['original'] = z.requires_grad_()
+    s['p0'] = z.detach().sigmoid()
+    assert s['p0'][0,0] == 1
+    loss,stats = coupled_loss(pol,s,y,2)
+    assert torch.isfinite(loss) and all(torch.isfinite(torch.as_tensor(v)) for v in stats.values())
+    loss.backward()
+    assert z.grad is None
+    for step in pol.steps:
+        grad = step.proposal.nominate.poles.weight.grad
+        assert torch.isfinite(grad).all() and grad.norm()>0
+    assert all(p.grad is None or torch.isfinite(p.grad).all() for p in pol.parameters())
+
+
+def test_deployed_reader_still_uses_calibrated_actions():
+    _,s,_,_ = aligned()
+    s['p0'] = s['p0'].double()
+    s['p0'][:,:4] = torch.tensor([.1,.9,.25,1.],dtype=torch.double)
+    st = start(s)
+    assert torch.isfinite(st['z']).all()
+    assert torch.allclose(st['z'][:,:4].double().sigmoid(),s['p0'][:,:4])
+    assert torch.equal(st['z'][:,4:],s['original'][:,4:])
+    assert torch.equal(st['p'],s['p0'])
+
+
 def test_transfer_does_not_randomize_the_trained_readers_or_fit_unavailable_outcomes():
     student,_,_,_ = aligned()
     policy,_,_,_ = aligned()

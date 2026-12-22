@@ -93,6 +93,10 @@ def scene(out, p0, threshold, original, flip):
 def start(s):
     p = s['p0']
     z = torch.cat((torch.logit(p[:,:4].clamp(1e-12,1-1e-12)),s['original'][:,4:]),1).float()
+    return initial_state(p,z)
+
+
+def initial_state(p,z):
     return dict(z=z, z0=z, p=p, h=z.new_zeros(len(p),HIST), spent=z.new_zeros(len(p),dtype=torch.long),
                 used=torch.full((len(p),2),-1,device=p.device,dtype=torch.long), op=torch.full_like(p[:,0],-1,dtype=torch.long))
 
