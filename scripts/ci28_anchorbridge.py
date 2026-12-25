@@ -204,7 +204,7 @@ def run(root,paths,scout,permit,resume):
     obj=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(obj)
     gate=read(permit)
-    path=Path('../ci28_adga01')
+    path=Path('../ci28_adga03')
     pre=read(path/'COMPLETE.json')
     require(pre['identity']==gate['identity'] and pre['files']==gate['files'] and not pre['test'] and
             all(file_sha256(path/(k+'.npz'))==v for k,v in pre['files'].items()) and

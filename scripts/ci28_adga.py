@@ -45,6 +45,28 @@ def density(d,beta,linear=False):
     return ell.softmax(-1),share
 
 
+class Temperature(nn.Module):
+    def __init__(self,track):
+        super().__init__()
+        self.track=track
+        self.register_buffer('origin',track.temp.detach().clone())
+
+    @property
+    def temp(self):
+        return self.track.temp
+
+    def forward(self,raw,geo):
+        a=self.track
+        w=(a.query@a.key).transpose(0,1)*a.layers.softmax(-1)[:,:,None]
+        s=F.linear(raw,w.flatten(1)/8.)+F.linear(geo,a.loc)
+        # Match the original scalar division bit-for-bit at step zero on CUDA.
+        now=F.softplus(a.temp)
+        scale=1.+(F.softplus(self.origin)-now)/(now+.35)
+        weights=((s/DESIGN['tau'])*scale).transpose(1,2).softmax(-1)
+        nodes=a.value(weights@raw)
+        return (nodes*a.readout).sum(-1),weights.reshape(len(raw),8,144,25).sum(-1),nodes
+
+
 class Rejectable(nn.Module):
     def __init__(self,track,visual):
         super().__init__()
@@ -88,8 +110,7 @@ def build(parent):
     for key in ARMS[1:]:
         a=models[key].a
         a.temp=nn.Parameter(a.loc.new_full((8,),init))
-        if key!='temperature':
-            models[key].a=Rejectable(a,key=='visual')
+        models[key].a=Temperature(a) if key=='temperature' else Rejectable(a,key=='visual')
     require({k:sum(p.numel() for p in v.parameters()) for k,v in models.items()}==PARAMS,'Parameter count')
     require(len({p.data_ptr() for p in models.parameters()})==sum(len(list(m.parameters())) for m in models.values()),
             'Shared parameters between arms')
@@ -99,11 +120,21 @@ def build(parent):
 @torch.no_grad()
 def common(models,raw):
     out={k:net(raw)['z'] for k,net in models.items()}
+    old=copy.deepcopy(models['temperature'])
+    old.a=old.a.track
+    z=old(raw)['z']
+    delta=(z-out['base']).abs()
+    record=dict(old_temp=float((F.softplus(old.a.temp)+.35)[0]),old_max=float(delta.max()),
+                old_changed=int((delta>0).sum()),new_max=float((out['temperature']-out['base']).abs().max()),
+                geometry_max=float((out['geometry']-out['visual']).abs().max()),
+                reason_max=max(float((v[:,4:]-out['base'][:,4:]).abs().max()) for v in out.values()))
+    print('PRECHECK_DELTAS',record,flush=True)
     require(torch.equal(out['base'],out['temperature']) and torch.equal(out['geometry'],out['visual']) and
             all(torch.equal(v[:,4:],out['base'][:,4:]) for v in out.values()),'Wrong paired initialization')
+    return record
 
 
-def paths(nets):
+def gradient_paths(nets):
     a=nets['visual'].a
     p=[nets['temperature'].a.temp,nets['geometry'].a.null_loc,a.track.temp,a.beta,a.threshold,
        a.null_loc,a.null_query,a.null_layers]
@@ -223,12 +254,12 @@ def run(root,paths,scout,permit,resume):
             n=check_batch_names([batch],names,pos)
             raw=backbone(batch['image'].cuda(non_blocking=True),ref)['reg12']
             if t==1:
-                common(nets,raw)
-                log(root,'preflight',exact=True,n=n)
+                deltas=common(nets,raw)
+                log(root,'preflight',exact=True,n=n,deltas=deltas)
             lr,diag=trunk.step(d,ex,nets,optim,{k:raw for k in nets},truth(batch).cuda(),t)
             pos+=n
             if j%60==0 or pos==len(order):
-                g=paths(nets)
+                g=gradient_paths(nets)
                 require(torch.isfinite(g).all() and (g[:7]>0).all() and (t==1 or g[7]>0) and
                         all(torch.isfinite(v).all() and (v>0).all() for v in diag.values()),'Inactive branch')
                 log(root,'update',epoch=ep+1,n=pos,step=t,lr=lr,diag={k:v.tolist() for k,v in diag.items()},

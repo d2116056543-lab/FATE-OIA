@@ -40,14 +40,22 @@ def main():
     spec=dict(counts=[1]*16,priors=[.25]*25)
     parent,opt=trunk.build(d,ex,ref,None,spec,'cpu')
     nets,optimizer=m.build(parent['reg12'])
-    m.common(nets,raw)
+    rec=m.common(nets,raw)
+    assert rec['new_max']==rec['geometry_max']==rec['reason_max']==0.
+    perturbed=copy.deepcopy(nets['temperature'])
+    with torch.no_grad():
+        perturbed.a.temp.add_(torch.linspace(-1.,1.,8))
+        expected=copy.deepcopy(perturbed)
+        expected.a=expected.a.track
+        torch.testing.assert_close(perturbed(raw)['z'],expected(raw)['z'],atol=2.e-6,rtol=1.e-6)
     y=torch.randint(2,(4,25)).float()
     y[0],y[1]=0.,1.
     for t in (1,2,61):
         trunk.step(d,ex,parent,opt,{k:raw for k in parent},y,t)
         trunk.step(d,ex,nets,optimizer,{k:raw for k in nets},y,t)
         assert all(torch.equal(p,parent['reg12'].state_dict()[k]) for k,p in nets['base'].state_dict().items())
-        g=m.paths(nets)
+        assert 'gradient_paths' in m.run.__code__.co_names and 'gradient_paths' not in m.run.__code__.co_varnames
+        g=m.gradient_paths(nets)
         assert torch.isfinite(g).all() and (g[:7]>0).all() and (g[7]==0)==(t==1),g
         for v in nets.values():
             assert all(torch.equal(p,nets['base'].r.state_dict()[k]) for k,p in v.r.state_dict().items())
