@@ -15,7 +15,7 @@ from torch.nn import functional as F
 ARMS = ('linear', 'logic', 'masked', 'dc')
 STEPS = 389
 DESIGN = dict(epochs=4, warmup=1, ramp='second epoch', lr=.00075, wd=.03, rank=.20, weight=.25, slots=10, levels=[3,7,11],
-              projection='8 original + 2 independent, shared key/value, exact eight-slot layout',
+              projection='8+2; original 4-column residual GEMM and signed support; singleton energy witnesses',
               frozen=True, geometry='same as base', reason='detached shared predictor',
               controls='algebra x fit-only masked supervision, exact historical base',
               selection='epoch 4, calibration only, no test', factors=['positive','availability','blocking'])
@@ -60,8 +60,7 @@ class ThreePath(nn.Module):
         self.combos = copy.deepcopy(head.combos)
         self.factor = copy.deepcopy(head.factor)
         self.forward_res = nn.Parameter(head.residual.detach()[:2].clone())
-        with torch.no_grad():
-            self.track.readout[6:8].mul_(.25)
+        self.register_buffer('lateral_res',head.residual.detach()[2:].clone())
         self.offset = nn.Parameter(torch.zeros(2,3))
         self.private = nn.Parameter(torch.zeros(2,3))
         p,n = [v.sum(0).float() for v in labels(y)]
@@ -92,24 +91,31 @@ class ThreePath(nn.Module):
             a,_,nodes = self.track(raw.flatten(1,2),head.geo)
         else:
             a,nodes = self.read(raw.flatten(1,2),head.geo)
-        pair = self.interact(nodes[:,:4].mean(1))
+        # Materialize the original leading dimension, not a strided view into ten columns.
+        core = a[:,:8].contiguous()
+        pair = self.interact(nodes[:,:8].contiguous()[:,:4].mean(1))
         joint = pair@head.cross.T+self.combos
-        front = a[:,:2]+a[:,4:8]@self.forward_res.T
-        v = torch.stack((a[:,2:4],a[:,6:8],a[:,8:10]),-1)
-        c = d.center(r,head.prior[4:].logit())
+        res = core[:,4:]@torch.cat((self.forward_res,self.lateral_res)).T
+        front = core[:,:2]+res[:,:2]
+        v = torch.stack((core[:,2:4],res[:,2:],a[:,8:10]),-1)
+        c = d.center(r.contiguous(),head.prior[4:].logit())
         w = head.signs*F.softplus(self.factor)
         plus = c@w.clamp_min(0.).T
         minus = c@(-w.clamp_max(0.)).T
         bridge = torch.stack((plus[:,2:],torch.zeros_like(plus[:,2:]),minus[:,2:]),-1)
-        linear = combine(v+self.offset+bridge,False)
+        support = c@w.T
+        # Keep the four-column projection and signed sum in the historical order.
+        linear = combine(v+self.offset,False)+support[:,2:]
         nonlinear = combine(v+self.offset+bridge,True)
         lateral = torch.lerp(linear,nonlinear,float(progress)) if logical and progress else linear
         visual = combine(v+self.offset,logical)
-        unary = torch.cat((front+plus[:,:2],lateral),-1)
-        energy = unary@head.states.T+joint if legacy else unary@head.states.T+pair@head.cross.T+self.combos
+        unary = torch.cat((front+support[:,:2],lateral),-1)
+        terms = unary@head.states.T
+        energy = terms+joint if legacy else terms+pair@head.cross.T+self.combos
         z = torch.cat((d.marginal(energy,head.states),r.detach()),1)
         return dict(z=z,energy=energy,v=v,bridge=bridge,offset=self.offset.expand_as(v),joint=joint,
-                    front=front,front_bridge=plus[:,:2],unary=unary,visual=visual,scores=a,nodes=nodes)
+                    front=front,front_bridge=support[:,:2],unary=unary,visual=visual,scores=a,nodes=nodes,
+                    terms=terms,support=support,pair=pair,res=res)
 
 
 def build(d,ex,ref,exchange,spec,device,fit_y):
@@ -145,15 +151,23 @@ def step(f,d,ex,head,nets,opt,raw,y,t,audit):
             with torch.no_grad():
                 old=net(d,head,raw,r,False,0.,legacy=True)
                 initial,_,nodes=head.a(raw.flatten(1,2),head.geo)
-                initial[:,6:8]*=.25
                 def delta(out):
                     return [float((v-ref).abs().max()) for v,ref in
                             [(out['scores'][:,:8],initial),(out['nodes'][:,:8],nodes),
                              (out['energy'],pred['energy']),(out['z'][:,:4],pred['z'][:,:4]),(out['z'][:,4:],r)]]
                 probes=dict(ten=delta(old),split=delta(q))
+                res0=initial[:,4:]@head.residual.T
+                support0=d.center(r.contiguous(),head.prior[4:].logit())@(head.signs*F.softplus(head.factor)).T
+                u0=initial[:,:4]+res0+support0
+                pair0=head.interact(nodes[:,:4].mean(1))
+                original=u0@head.states.T+pair0@head.cross.T+head.combos
+                strided=q['scores'][:,4:8]@head.residual.T
+                terms={'res':(q['res'],res0),'strided':(strided,res0),'prior':(q['support'],support0),
+                       'unary':(q['unary'],u0),'pair':(q['pair'],pair0),'base':(original,pred['energy'])}
+                parts={k:float((a-b).abs().max()) for k,(a,b) in terms.items()}
                 if (not torch.equal(q['z'][:,4:],r) or not torch.equal(q['nodes'][:,:8],nodes) or
                         not torch.allclose(q['z'],pred['z'],rtol=1.e-5,atol=2.e-5)):
-                    raise ValueError('Initial prediction drift '+str(probes))
+                    raise ValueError('Initial prediction drift '+str((probes,parts)))
         main = task(q)
         aux = net.masked_loss(q['v'],y)
         if audit:
@@ -171,6 +185,7 @@ def step(f,d,ex,head,nets,opt,raw,y,t,audit):
                               shared_cos=float(F.cosine_similarity(b,e,dim=0)))
             if t==1:
                 paths[key]['initial_max_abs']=probes
+                paths[key]['initial_parts']=parts
         loss = main+.25*progress*aux if progress and key in ('masked','dc') else main
         loss.backward()
         grad = nn.utils.clip_grad_norm_(net.parameters(),1.,error_if_nonfinite=True)
@@ -191,16 +206,21 @@ def observe(f,d,head,nets,raw,group,detail):
         logical = key in ('logic','dc')
         q = net(d,head,raw,r,logical,1.)
         out[key] = q['z'][:,:4]
-        for name in ('v','offset','bridge','front','front_bridge','joint','unary','visual'):
+        for name in ('v','offset','bridge','front','front_bridge','joint','unary','visual','support'):
             out[key+'_'+name] = q[name]
+        out[key+'_effective']=q['terms'][:,[1,2,4,8]]
+        def probe(name,u):
+            term=u@head.states.T
+            out[key+name+'_effective']=term[:,[1,2,4,8]]
+            out[key+name]=d.marginal(term+q['joint'],head.states)
         unlinked = torch.cat((q['front'],q['visual']),1)
-        out[key+'_off'] = d.marginal(unlinked@head.states.T+q['joint'],head.states)
+        probe('_off',unlinked)
         for i in range(3):
             v = q['v'].clone()
             v[:,:,i] = 0.
-            lat = combine(v+q['offset']+q['bridge'],logical)
+            lat = combine(v+q['offset']+q['bridge'],True) if logical else combine(v+q['offset'],False)+q['support'][:,2:]
             u = torch.cat((q['unary'][:,:2],lat),1)
-            out[key+'_cut'+str(i)] = d.marginal(u@head.states.T+q['joint'],head.states)
+            probe('_cut'+str(i),u)
     return out
 
 
