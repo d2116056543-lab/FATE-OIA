@@ -121,6 +121,10 @@ def predict(nets,raw,constant=None):
         centered=torch.tanh(.5*(r-net.prior[4:].logit()))
         out[key+'_bridge']=centered@(net.signs*F.softplus(net.factor)).T
         out[key+'_energy']=fields[key]['energy']
+        if key=='base':
+            out['terms']=centered[:,None,:]*(net.signs*F.softplus(net.factor))[None,:,:]
+            a,_,_=net.a(raw.flatten(1,2),net.geo)
+            out['unary']=a[:,:4]+a[:,4:]@net.residual.T
     require(all(torch.equal(out[k][:,4:],out['base'][:,4:]) for k in ARMS),'Reason drift')
     for key in ('geometry','visual'):
         out.update({key+'_'+label:v for label,v in nets[key].a.observed.items()})

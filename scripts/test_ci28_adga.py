@@ -58,6 +58,8 @@ def main():
     for batch in (1,3,4):
         x=raw[:batch]
         q=m.predict(nets,x)
+        torch.testing.assert_close(q['terms'].sum(-1),q['base_bridge'])
+        torch.testing.assert_close(q['unary']+q['base_bridge']+nets['base'].combos[[1,2,4,8]],q['base_energy'][:,[1,2,4,8]])
         for key in ('base','visual'):
             check=copy.deepcopy(nets[key])
             check.signs.zero_()
