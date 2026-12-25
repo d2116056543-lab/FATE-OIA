@@ -58,6 +58,11 @@ def main():
     for batch in (1,3,4):
         x=raw[:batch]
         q=m.predict(nets,x)
+        for key in ('base','visual'):
+            check=copy.deepcopy(nets[key])
+            check.signs.zero_()
+            direct=q[key+'_energy']-q[key+'_bridge']@check.states.T
+            torch.testing.assert_close(check(x)['z'][:,:4],d.marginal(direct,check.states),atol=4.e-6,rtol=0.)
         alt=m.predict(nets,x,float(q['visual_vmean'].double().mean()))
         assert all(torch.equal(v,alt[k]) for k,v in q.items()) and nets['visual'].a.mode=='live'
         assert all(not torch.equal(alt['visual'][:,:4],alt[k]) for k in ('unit','linear','constant'))

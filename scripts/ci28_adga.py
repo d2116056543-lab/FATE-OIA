@@ -112,8 +112,16 @@ def paths(nets):
 
 @torch.no_grad()
 def predict(nets,raw,constant=None):
-    out={k:net(raw)['z'] for k,net in nets.items()}
-    require(all(torch.equal(v[:,4:],out['base'][:,4:]) for v in out.values()),'Reason drift')
+    fields={k:net(raw) for k,net in nets.items()}
+    out={k:v['z'] for k,v in fields.items()}
+    # Sufficient statistics to cut individual unary terms without storing image features.
+    for key in ('base','visual'):
+        net=nets[key]
+        r=out[key][:,4:].contiguous()
+        centered=torch.tanh(.5*(r-net.prior[4:].logit()))
+        out[key+'_bridge']=centered@(net.signs*F.softplus(net.factor)).T
+        out[key+'_energy']=fields[key]['energy']
+    require(all(torch.equal(out[k][:,4:],out['base'][:,4:]) for k in ARMS),'Reason drift')
     for key in ('geometry','visual'):
         out.update({key+'_'+label:v for label,v in nets[key].a.observed.items()})
     track=nets['visual'].a
