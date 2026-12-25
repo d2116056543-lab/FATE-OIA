@@ -15,7 +15,7 @@ def same(left,right):
     return all(torch.equal(t,right.state_dict()[k]) for k,t in left.state_dict().items())
 
 
-def test():
+def test(paired=False):
     torch.set_num_threads(3)
     torch.manual_seed(f.SEED)
     backbone=Tiny().eval().requires_grad_(False)
@@ -23,7 +23,7 @@ def test():
     spec=dict(counts=[1.]*16,priors=[.25]*25)
     inputs=d,ex,ref,Path(ex.__file__),spec,backbone
     torch.manual_seed(f.SEED)
-    head,nets,opt=a.build(f,*inputs)
+    head,nets,opt=a.build(f,*inputs,paired_math=paired)
     torch.manual_seed(f.SEED)
     head0,nets0,opt0=f.build(*inputs)
     assert same(head,head0) and all(same(k,nets0['dispute']) for k in nets.values())
@@ -43,6 +43,8 @@ def test():
         f.step(head0,nets0,opt0,dino,ref,ex,d,batch,y,g,t,True)
         diag,rows=a.step(f,d,ex,ref,head,nets,opt,dino,batch,y,g,t,True)
         assert same(head,head0) and same(nets['original'],nets0['dispute'])
+        if paired:
+            assert same(nets['original'],nets['twin'])
         assert all(same(n.r,nets0['dispute'].r) for n in nets.values())
         if t>389:
             assert all(diag[k].shape==(14,) and torch.isfinite(diag[k]).all() for k in a.ARMS)
@@ -59,3 +61,4 @@ def test():
 
 if __name__=='__main__':
     test()
+    test(True)

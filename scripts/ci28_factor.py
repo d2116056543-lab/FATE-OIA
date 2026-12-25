@@ -1,6 +1,7 @@
 """Matched 2x2 screen: action donor penalty and isolated action supervision, not new data."""
 import argparse
 import copy
+from contextlib import nullcontext
 import importlib.util
 import json
 from pathlib import Path
@@ -34,15 +35,44 @@ def read(p):
     return json.loads(p.read_bytes())
 
 
-def build(f,d,ex,ref,exchange,spec,backbone):
+def build(f,d,ex,ref,exchange,spec,backbone,paired_math=False):
     head,models,_=f.build(d,ex,ref,exchange,spec,backbone)
     prototype=models['dispute']
-    nets=nn.ModuleDict({k:copy.deepcopy(prototype) for k in ARMS})
+    names=(*ARMS,'twin') if paired_math else ARMS
+    nets=nn.ModuleDict({k:copy.deepcopy(prototype) for k in names})
     groups=[list(head.parameters())]+[sum((f.buckets(net)[i] for net in nets.values()),[]) for i in (0,1)]
     ids=[id(p) for params in groups for p in params]
     require(len(ids)==len(set(ids))==len(list(head.parameters()))+len(list(nets.parameters())),'Incomplete optimizer')
     opt=torch.optim.AdamW([dict(params=p) for p in groups],weight_decay=.03)
     return head,nets,opt
+
+
+def kernel(math_only):
+    if not math_only or not torch.cuda.is_available():
+        return nullcontext()
+    if hasattr(torch.nn,'attention') and hasattr(torch.nn.attention,'sdpa_kernel'):
+        att=torch.nn.attention
+        return att.sdpa_kernel([att.SDPBackend.MATH])
+    return torch.backends.cuda.sdp_kernel(enable_flash=False,enable_math=True,enable_mem_efficient=False)
+
+
+def repeat_backward(net,inputs):
+    # Identical input and upstream gradient, no optimizer step, no change to training RNG.
+    coarse,fine,low=inputs
+    x=torch.cat((coarse,fine+net.r.skip(low)),1).detach()
+    block=net.r.block
+    require(not block.training and getattr(block.attn,'ci26_fast',False),'Expected SDPA in copied block')
+    result={}
+    for tag,m in [('default',False),('math',True)]:
+        with kernel(m),torch.autocast('cuda',dtype=torch.bfloat16):
+            y=block(x)
+        grad=torch.linspace(-1.,1.,y.numel(),device=x.device).reshape_as(y).to(y.dtype)
+        copies=[torch.autograd.grad(y,block.attn.qkv.weight,grad,retain_graph=True)[0] for _ in range(4)]
+        require(all(torch.isfinite(v).all() and v.norm()>0 for v in copies),'Invalid SDPA probe')
+        result[tag]=[int(torch.count_nonzero(v!=copies[0])) for v in copies[1:]]
+        result[tag+'_max']=max(float((v-copies[0]).abs().max()) for v in copies[1:])
+    require(not any(result['math']),'Math backward is not repeatable')
+    return result
 
 
 def own_loss(initial,increment,y):
@@ -89,9 +119,12 @@ def step(f,d,ex,ref,head,nets,opt,dino,batch,y,group,t,audit):
         donor=f.donors(prop,group)
         good,foreign=f.gather(raw,h,ids),f.gather(raw,h,ids,donor)
         labels=(y[:,:4].long()*(1<<torch.arange(4,device=y.device))).sum(1)
+        if 'twin' in nets and audit and y.is_cuda:
+            audit_rows['repeat_backward']=repeat_backward(nets['original'],good)
         for name,net in nets.items():
-            clean=net(d,prop,good,backbone.norm)
-            wrong=net(d,prop,foreign,backbone.norm)
+            with kernel('twin' in nets):
+                clean=net(d,prop,good,backbone.norm)
+                wrong=net(d,prop,foreign,backbone.norm)
             if t==STEPS+1:
                 require(torch.equal(clean['z'],prop['z']),'Initial correction')
             a,r,pen,extra=terms(f,d,ex,net,head,prop,clean,wrong,y,group,backbone.blocks[10],name)
@@ -110,6 +143,9 @@ def step(f,d,ex,ref,head,nets,opt,dino,batch,y,group,t,audit):
             require(all(torch.equal(g,p.grad) for g,p in zip(before,head.parameters())),'First read polluted')
             require(not any(p.grad is not None for p in backbone.parameters()),'Unfrozen prefix')
     opt.step()
+    if 'twin' in nets and t>STEPS:
+        require(torch.equal(diag['original'],diag['twin']),'Same-treatment control diverged at '+str(t))
+        require(all(torch.equal(diag['original'][1],diag[k][1]) for k in ARMS),'Reason loss drift at '+str(t))
     return diag,audit_rows
 
 
@@ -152,7 +188,8 @@ def evaluate(root,tag,f,d,ref,head,nets,dino,loader,ds,ids,groups,parent):
             n=check_batch_names([b],names,pos)
             raw,h=f.encode(ref,dino,b)
             group=torch.as_tensor(groups[ids[pos:pos+n]],device=raw.device)
-            out,index=views(f,d,head,nets,raw,h,dino.backbone.norm,group,tag=='outer')
+            with kernel('twin' in nets):
+                out,index=views(f,d,head,nets,raw,h,dino.backbone.norm,group,tag=='outer')
             if chosen is not None:
                 require(np.array_equal(index.cpu().numpy(),chosen[pos:pos+n]),'Address drift')
             out['y']=truth(b).bool()
@@ -162,14 +199,20 @@ def evaluate(root,tag,f,d,ref,head,nets,dino,loader,ds,ids,groups,parent):
             if pos%900==0 or pos==len(ids):
                 log(root,'eval',tag=tag,n=pos)
         arr={k:np.concatenate(v) for k,v in rows.items()}
+        historical=np.array_equal(old['dispute'],np.c_[arr['original'],arr['reasons']])
         require(pos==len(ids) and all(np.isfinite(v).all() for v in arr.values()) and
-                all(np.array_equal(old[k],arr[k]) for k in ('base','y')) and
-                np.array_equal(old['dispute'],np.c_[arr['original'],arr['reasons']]),'Historical fork replay')
-    log(root,'paired',tag=tag,n=pos,exact=True,addresses=chosen is not None)
+                all(np.array_equal(old[k],arr[k]) for k in ('base','y')),'Historical first read or labels')
+        if 'twin' in nets:
+            require(all(np.array_equal(arr[k],arr[k.replace('original','twin')]) for k in arr
+                        if k.startswith('original')),'Twin prediction mismatch')
+        else:
+            require(historical,'Historical fork replay')
+    log(root,'paired',tag=tag,n=pos,exact=True,addresses=chosen is not None,historical_second=historical,
+        reference='math_twin' if 'twin' in nets else 'dispute')
     return atomic_npz(root/(tag+'.npz'),idx=np.array(ids),names=np.array(names),group=groups[ids],**arr)
 
 
-def trainer(root,source,exchange,addon,fork,resume):
+def trainer(root,source,exchange,addon,fork,resume,paired_math=False):
     from fate_oia.engine.ci26_base import (OrderedImages,atomic,digest_state,file_sha256,load,log,
                                          make_base,object_sha256,seed_all,truth)
     from fate_oia.engine.ci27_data import data,load_plan,split_indices
@@ -195,13 +238,14 @@ def trainer(root,source,exchange,addon,fork,resume):
     seed_all(SEED)
     dino=make_base(cfg,opt).foundation.dino.eval().requires_grad_(False)
     seed_all(SEED)
-    head,nets,optim=build(f,d,ex,ref,exchange,spec,dino.backbone)
+    head,nets,optim=build(f,d,ex,ref,exchange,spec,dino.backbone,paired_math)
     require(digest_state(dino.state_dict())==m['backbone']==end['backbone'] and
             digest_state(head.state_dict())==m['head_start'] and
             all(digest_state(h.state_dict())==m['initial'][0] for h in nets.values()),'Initialization')
     info=dict(script=file_sha256(Path(__file__)),source=m['source'],scan=m['scan'],parent=m['identity'],fork=m['script'],
               split=m['split'],backbone=m['backbone'],test=False,feature_cache=False,fit=len(fit),cal=len(cal),
-              outer=len(outer),batch=30,seed=SEED,steps=STEPS,arms=list(ARMS),design=DESIGN)
+              outer=len(outer),batch=30,seed=SEED,steps=STEPS,arms=list(nets),design=DESIGN,
+              control='math_twin' if paired_math else 'historical_dispute')
     manifest=dict(identity=object_sha256(info),**info)
     path=root/'last.pth'
     verify_space(root,opt)
@@ -242,9 +286,10 @@ def trainer(root,source,exchange,addon,fork,resume):
                 q=ref_rows[ep+1]
                 hashes={k:digest_state(net.state_dict()) for k,net in nets.items()}
                 reasons={digest_state(net.r.state_dict()) for net in nets.values()}
-                require(digest_state(head.state_dict())==q['head'] and hashes['original']==q['branches']['dispute']
-                        and object_sha256(order)==q['order'] and len(reasons)==1 and
-                        len(set(hashes.values()))==(1 if ep==0 else 4),'Historical or factorial pairing broken')
+                require(digest_state(head.state_dict())==q['head'] and object_sha256(order)==q['order'],'Head or order drift')
+                require(hashes['original']==(hashes['twin'] if paired_math else q['branches']['dispute']),'Control drift')
+                require(len(reasons)==1,'Explanation weights diverged')
+                require(len(set(hashes.values()))==(1 if ep==0 else 4),'Unexpected number of active arms')
                 log(root,'coverage',epoch=ep+1,n=pos,step=t,order=q['order'],head=q['head'],branches=hashes,reason=reasons.pop())
             if t in (1,STEPS+1) or j%100==99 or pos==len(fit):
                 verify_space(root,opt)
@@ -273,6 +318,7 @@ if __name__=='__main__':
     for key in ('root','source','exchange','addon','fork'):
         parser.add_argument('--'+key,type=Path,required=True)
     parser.add_argument('--resume',action='store_true')
+    parser.add_argument('--paired-math',action='store_true')
     args=parser.parse_args()
     args.root.mkdir(exist_ok=args.resume)
     with (args.root/'lock').open('a+b') as lock:
