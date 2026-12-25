@@ -48,6 +48,15 @@ def test():
     with torch.no_grad():
         h=net.encode(net.project(x,'transfer',1.),True)
         z=net.readout(ex,h)
+        assert f.check_marginal(z,net.states)['explicit_error']<2.e-6
+        broken=dict(z=z['z'].clone(),energy=z['energy'])
+        broken['z'][0,0]+=.1
+        try:
+            f.check_marginal(broken,net.states)
+        except ValueError as err:
+            assert 'Bad action marginal' in str(err)
+        else:
+            raise AssertionError('Changed logit passed')
         assert z['z'].shape==(4,25) and (z['na']>0).all() and (z['na']<1).all()
         assert (z['z'][:,:4]-z['no_link']).abs().max()>0
         for heads in (net.a,net.r):

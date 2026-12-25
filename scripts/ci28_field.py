@@ -248,7 +248,19 @@ def clip(model):
     return torch.stack([nn.utils.clip_grad_norm_(grp,1.,error_if_nonfinite=True) for grp in (common,action,reason)])
 
 
-def batch_step(ex,d,models,optimizer,x,y,group,seed,t,steps,check):
+@torch.no_grad()
+def check_marginal(pred,states):
+    target=pred['z'][:,:4].double().sigmoid()
+    legacy=pred['energy'].softmax(1)@states
+    # Do not use a second reduced-precision GEMM as an independent probability reference.
+    ref=(pred['energy'].double().softmax(1)[:,:,None]*states.double()).sum(1)
+    err=(ref-target).abs().max().item()
+    require(torch.allclose(ref,target,atol=2.e-6,rtol=1.e-5),f'Bad action marginal: explicit FP64 error {err}')
+    return dict(explicit_error=err,legacy_error=float((legacy-target).abs().max()),
+                tf32=torch.backends.cuda.matmul.allow_tf32,legacy_pass=torch.allclose(legacy,pred['z'][:,:4].sigmoid(),atol=2.e-6,rtol=1.e-5))
+
+
+def batch_step(ex,d,models,optimizer,x,y,group,seed,t,steps,check,marginals=None):
     scale=max(0.,min(1.,(t-steps)/steps))
     plan=random_plan(x,group,seed+175000+t)
     ctx=negatives(x,y,group)
@@ -263,8 +275,9 @@ def batch_step(ex,d,models,optimizer,x,y,group,seed,t,steps,check):
             if prev is not None and (t==1 or (tag=='transfer' and scale==0.)):
                 require(torch.equal(prev,pred['z']),'Unequal paired start')
             prev=pred['z'].detach()
-            prob=pred['energy'].softmax(1)@model.states
-            require(torch.allclose(prob,pred['z'][:,:4].sigmoid(),atol=2.e-6,rtol=1.e-5),'Bad action marginal')
+            audit=check_marginal(pred,model.states)
+            if marginals is not None:
+                marginals[tag]=audit
             grad=torch.autograd.grad(pred['energy'].square().mean(),[model.r.weight,model.factor],
                                      allow_unused=True,retain_graph=True)
             require(grad[0] is None and grad[1].norm()>0,'Action-to-reason path')
@@ -405,7 +418,10 @@ def run(root,source,exchange,addon,resume):
             group=torch.as_tensor(groups[ids[pos:pos+n]],device='cuda')
             y=truth(b).cuda()
             x=prepare(ref.encode(dino,b))
-            lr,scale,diag,valid=batch_step(ex,d,models,optimizer,x,y,group,seed,t,steps,j==0)
+            marginals={}
+            lr,scale,diag,valid=batch_step(ex,d,models,optimizer,x,y,group,seed,t,steps,j==0,marginals)
+            if j==0:
+                log(root,'marginal_check',epoch=ep+1,step=t,arms=marginals)
             if scale>0:
                 totals+=valid
             pos+=n
