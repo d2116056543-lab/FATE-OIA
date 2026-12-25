@@ -15,7 +15,8 @@ RIDGE = (.1, 1., 10., 100.)
 DESIGN = dict(views=list(VIEWS), widths=[1152,48], rank=8, zones=[3,4], arms=list(ARMS),
               dims=[96,528,528,528,624,624], ridge=list(RIDGE), fold='source % 5 == 0',
               offset='dense action logits; one quadratic logistic step, fixed intercept and slope',
-              paired='linear part unchanged even for permuted products', seed=282113, fit_passes=2)
+              paired='linear part unchanged even for permuted products', seed=282113, fit_passes=2,
+              diagnostic='calibration only: signed support, natural-bit order joint probabilities, flipped logits')
 
 
 def require(ok, message):
@@ -175,7 +176,8 @@ def run(root,paths):
             else:
                 x=nets['old']['field'](raw)
                 gate,v=head(raw,x['z'],'dense')
-                dense=head.predict(d,x,gate,v,'dense')['z']
+                pred=head.predict(d,x,gate,v,'dense')
+                dense=pred['z']
                 z=dense[:,:4].double()
                 gen=torch.Generator(device='cuda').manual_seed(b.SEED+(100000 if phase=='cal' else 0)+pos)
                 perm=torch.rand(n,12,device='cuda',generator=gen).argsort(1)
@@ -183,7 +185,19 @@ def run(root,paths):
                     fold=torch.as_tensor(groups[idx[pos:pos+n]]%5==0,device='cuda')
                     w,r=masks(z,truth(batch)[:,:4].cuda(),fold)
                 else:
-                    data=dict(y=truth(batch).bool(),global_z=x['z'],dense=dense,perm=perm.byte())
+                    field=nets['old']['field']
+                    support=d.center(x['z'][:,4:],field.prior[4:].logit())@(
+                        field.signs*torch.nn.functional.softplus(field.factor)).T
+                    state_id=(field.states.long()*torch.tensor([1,2,4,8],device='cuda')).sum(1)
+                    require(torch.equal(state_id.sort().values,torch.arange(16,device='cuda')),'Unexpected states')
+                    joint=pred['energy'].double().softmax(1)[:,state_id.argsort()]
+                    flipped=backbone(batch['image'].cuda(non_blocking=True).flip(-1),ref)['reg12']
+                    xf=field(flipped)
+                    gf,vf=head(flipped,xf['z'],'dense')
+                    mirror=head.predict(d,xf,gf,vf,'dense')['z'][:,:4]
+                    del flipped,xf,gf,vf
+                    data=dict(y=truth(batch).bool(),global_z=x['z'],dense=dense,perm=perm.byte(),
+                              support=support,joint=joint,mirror=mirror)
                 for key,u in features.items():
                     for arm,f in zip(ARMS,design(u,bases[key],table,perm)):
                         name=key+'_'+arm
