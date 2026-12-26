@@ -4,3 +4,5 @@ test_ci29_*.py text eol=lf
 ci28_*.py text eol=lf
 ci30_*.py text eol=lf
 test_ci30_*.py text eol=lf
+ci32_*.py text eol=lf
+test_ci32_*.py text eol=lf

@@ -16,7 +16,14 @@ def recover(root, source, snapshot):
     check(not any((root / f).exists() for f in ('COMPLETE.json','pred.npz','edits.npz')), 'Output exists')
     original = read(root/'manifest.json')
     check(original['source'] == {p.name:sha(p) for p in snapshot.glob('*.py')}, 'Source changed')
-    p, spatial, nets, meta = job.setup(original['mode'], source)
+    method={}
+    if original.get('reader')=='ci32_interface':
+        import ci32_interface
+        method['route']=ci32_interface
+    if original.get('reader')=='ci32_roles':
+        import ci32_roles
+        method['route']=ci32_roles
+    p, spatial, nets, meta = job.setup(original['mode'], source,**method)
     check(original == meta, 'Inputs or code differ')
     events = [json.loads(t) for t in (root/'events.jsonl').read_bytes().splitlines()]
     orders = [(t['epoch'],t['n'],t['order']) for t in events if t['event']=='coverage']
@@ -30,7 +37,7 @@ def recover(root, source, snapshot):
     # The original evaluation used a raw print() for its table; tolerate lost output on replay.
     job.print = lambda *args,**kwargs: console(*args)
     log(root,'evaluation_replay',reader=sha(root/'reader.pth'),program=sha(Path(__file__)))
-    table,digest,proof = job.evaluate(root,p,spatial,nets,meta)
+    table,digest,proof = job.evaluate(root,p,spatial,nets,meta,**method)
     check(all(digest_state(v.state_dict())==meta[k] for v,k in
               [(p.net,'frozen'),(spatial,'maps'),(p.backbone,'public')]),'Frozen drift')
     atomic(root/'COMPLETE.json',dict(identity=meta['identity'],exact=True,steps=steps,n=len(p.outer),
@@ -42,5 +49,5 @@ def recover(root, source, snapshot):
 if __name__ == '__main__':
     ap=argparse.ArgumentParser()
     for name in ('root','source','snapshot'):
-        ap.add_argument('--'+name,type=Path,required=True)
+        ap.add_argument('--'+name,type=Path,required=name!='source')
     recover(**vars(ap.parse_args()))

@@ -15,17 +15,22 @@ import ci32_route as route
 from ci29_parent import SEED, check, sha, read
 
 
-def setup(mode,source):
+def setup(mode,source,route=route):
     from fate_oia.engine.ci26_base import digest_state,object_sha256,seed_all
     p=parent.prepare(mode)
-    end=read(source/'COMPLETE.json'); ck=source/'ground.pth'
-    check(sha(ck)==end['model'] and sha(source/'membership.json')==end['membership'],'Spatial model')
-    state=torch.load(ck,map_location='cpu',weights_only=True)
-    cfg=state['meta']
-    check(cfg['identity']==end['identity'] and cfg['script']==sha(Path(ground.__file__)) and
-          state['epoch']==cfg['epochs'] and cfg['parent']==p.ck and cfg['public']==p.public,'Training identity')
-    spatial=nn.ModuleDict({k:ground.Ground() for k in ('real','displaced')})
-    spatial.load_state_dict(state['state']);spatial.requires_grad_(False).cuda().eval()
+    if getattr(route,'OIA_ONLY',False):
+        check(source is None,'No extra supervision for the role reader')
+        spatial=nn.ModuleDict(); end={'model':None}
+    else:
+        check(source is not None,'Spatial model required')
+        end=read(source/'COMPLETE.json'); ck=source/'ground.pth'
+        check(sha(ck)==end['model'] and sha(source/'membership.json')==end['membership'],'Spatial model')
+        state=torch.load(ck,map_location='cpu',weights_only=True)
+        cfg=state['meta']
+        check(cfg['identity']==end['identity'] and cfg['script']==sha(Path(ground.__file__)) and
+              state['epoch']==cfg['epochs'] and cfg['parent']==p.ck and cfg['public']==p.public,'Training identity')
+        spatial=nn.ModuleDict({k:ground.Ground() for k in ('real','displaced')})
+        spatial.load_state_dict(state['state']);spatial.requires_grad_(False).cuda().eval()
     seed_all(SEED)
     a=route.Route()
     nets=nn.ModuleDict({k:copy.deepcopy(a) for k in route.TRAIN}).cuda()
@@ -37,13 +42,13 @@ def setup(mode,source):
               frozen=digest_state(p.net.state_dict()),maps=digest_state(spatial.state_dict()),
               init=digest_state(a.state_dict()),trainable=sum(u.numel() for u in a.parameters()),
               source={q.name:sha(q) for q in sorted(Path(__file__).parent.glob('*.py'))},
-              train_arms=list(route.TRAIN),primary='real',independent_test=False)
+              train_arms=list(route.TRAIN),reader=route.__name__,primary='real',independent_test=False)
     check(all(digest_state(h.state_dict())==meta['init'] for h in nets.values()),'Unequal initial weights')
     meta['identity']=object_sha256(meta)
     return p,spatial,nets,meta
 
 
-def train(root,p,spatial,nets,meta):
+def train(root,p,spatial,nets,meta,route=route):
     from fate_oia.engine.ci26_base import OrderedImages,atomic,log,truth,object_sha256,digest_state
     from fate_oia.engine.train_ci26 import check_batch_names,shuffled,verify_space
     opt=torch.optim.AdamW(nets.parameters(),lr=route.LR,weight_decay=.03)
@@ -59,6 +64,9 @@ def train(root,p,spatial,nets,meta):
             rgb=batch['image'].cuda(non_blocking=True); y=truth(batch).cuda()
             raw,_,z=parent.encode(p,rgb)
             guide=route.guide(raw,spatial)
+            if hasattr(route,'prepare_loss'):
+                route.prepare_loss(guide,z,meta,names[pos:pos+size])
+                guide['progress']=t/total
             losses=[]; norms=[]
             for key,h in nets.items():
                 loss=route.objective(h,raw,z,y,guide,key)
@@ -87,8 +95,8 @@ def train(root,p,spatial,nets,meta):
 
 
 @torch.no_grad()
-def evaluate(root,p,spatial,nets,meta):
-    from fate_oia.engine.ci26_base import OrderedImages,log,truth
+def evaluate(root,p,spatial,nets,meta,route=route):
+    from fate_oia.engine.ci26_base import OrderedImages,log,truth,console
     from fate_oia.engine.train_ci26 import check_batch_names
     from fate_oia.engine.ci27_replay import atomic_npz
     nets.eval();pos=0;rows={}
@@ -122,12 +130,12 @@ def evaluate(root,p,spatial,nets,meta):
     table={k:audit.evaluate(y,pred[k],layer.sigmoid(v),before) for k,v in z.items()}
     check(abs(table['baseline']['f1'][0]-expected)<5.e-7,'Wrong base')
     for k,v in table.items():
-        print(k,np.round(v['f1'],6),np.round(v['mAP'],6),v['equal_tp'],v['corrected'],v['harmed'],flush=True)
+        console(k,np.round(v['f1'],6),np.round(v['mAP'],6),v['equal_tp'],v['corrected'],v['harmed'])
     keys=list(z);check(keys[0]=='baseline','Missing anchor')
     groups=np.array([s.split('_')[0] for s in p.names])
     cis=audit.bootstrap(y,[pred[k] for k in keys],groups,4000)
     for k,ci in zip(keys[1:],cis): table[k]['delta_ci']=ci
-    for k in ['plain','displaced','swap','fixed']:
+    for k in getattr(route,'CONTROLS',('plain','displaced','swap','fixed')):
         table[k]['real_minus_control_ci']=audit.bootstrap(y,[pred[k],pred['real']],groups,4000)[0]
     digest=atomic_npz(root/'pred.npz',names=np.array(p.names),y=y,tau=p.tau,**z)
     packed={k:np.packbits(v^before,axis=1) for k,v in pred.items()}
@@ -135,16 +143,22 @@ def evaluate(root,p,spatial,nets,meta):
     return table,digest,proof
 
 
-def run(root,source,mode):
+def run(root,source,mode,interface=False,roles=False):
     from fate_oia.engine.ci26_base import atomic,log,digest_state
     from fate_oia.engine.train_ci26 import verify_space
     root.mkdir(exist_ok=False)
-    p,spatial,nets,meta=setup(mode,source)
+    if roles:
+        import ci32_roles as method
+    elif interface:
+        import ci32_interface as method
+    else:
+        method=route
+    p,spatial,nets,meta=setup(mode,source,method)
     atomic(root/'manifest.json',meta)
     log(root,'start',fit=len(p.fit),params=meta['trainable'],free=verify_space(root,p.opt))
-    route.smoke(nets['real'])
-    steps=train(root,p,spatial,nets,meta)
-    table,digest,proof=evaluate(root,p,spatial,nets,meta)
+    method.smoke(nets['real'])
+    steps=train(root,p,spatial,nets,meta,method)
+    table,digest,proof=evaluate(root,p,spatial,nets,meta,method)
     check(all(digest_state(v.state_dict())==meta[k] for v,k in
               [(p.net,'frozen'),(spatial,'maps'),(p.backbone,'public')]),'Frozen drift')
     atomic(root/'COMPLETE.json',dict(identity=meta['identity'],exact=True,steps=steps,n=len(p.outer),
@@ -155,6 +169,9 @@ def run(root,source,mode):
 
 if __name__=='__main__':
     ap=argparse.ArgumentParser()
-    ap.add_argument('--root',required=True,type=Path);ap.add_argument('--source',required=True,type=Path)
+    ap.add_argument('--root',required=True,type=Path);ap.add_argument('--source',type=Path)
     ap.add_argument('--mode',choices=['pilot','full'],required=True)
+    group=ap.add_mutually_exclusive_group()
+    group.add_argument('--interface',action='store_true')
+    group.add_argument('--roles',action='store_true')
     run(**vars(ap.parse_args()))
