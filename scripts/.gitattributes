@@ -1,3 +1,6 @@
 # The remote replay manifest identifies these scripts by SHA-256 of their bytes.
 ci29_*.py text eol=lf
 test_ci29_*.py text eol=lf
+ci28_*.py text eol=lf
+ci30_*.py text eol=lf
+test_ci30_*.py text eol=lf
