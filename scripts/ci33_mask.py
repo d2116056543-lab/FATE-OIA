@@ -13,6 +13,9 @@ from ci29_parent import check, sha, read
 NAMES=('geometry','predicate','shift40','context')
 AREA=216
 CHUNK=300
+PRIOR='761ea6b00b0ab5331c7b1952237462d29a641033e1de56014ebdc24596ac963d'
+VERIFIED={'cal0.npz':'a9597bfc4aafbc9724cbb06444f6e974dc32d730b35492264b3813f74ad99e4d',
+          'cal300.npz':'b59dc21f8f76a61658e93b13e43b82541c57c1675122491cae3cc6d0d7da214c'}
 
 
 def masks(q, side):
@@ -43,7 +46,7 @@ def perturb(rgb,blur,mask):
 
 
 @torch.no_grad()
-def experiment(root,source):
+def experiment(root,source,previous):
     from fate_oia.engine.ci26_base import OrderedImages,atomic,log,truth,digest_state,object_sha256
     from fate_oia.engine.ci27_replay import atomic_npz
     from fate_oia.engine.train_ci26 import verify_space,check_batch_names
@@ -61,6 +64,11 @@ def experiment(root,source):
               maps=digest_state(maps.state_dict()),public=p.public,files=hashes,arms=NAMES,area=AREA,
               view=[.75,.25],margin=1.25,tau=p.tau.tolist(),feature_cache=False,uses_test=False,
               input_code={f.name:sha(f) for f in sorted(Path(__file__).parent.glob('*.py'))})
+    if previous:
+        old=read(previous/'manifest.json')
+        check(old['identity']==PRIOR==object_sha256({k:v for k,v in old.items() if k!='identity'}),'Previous run')
+        check(all(old[k]==json.loads(json.dumps(v)) for k,v in meta.items() if k not in ('input_code','script')),'Previous protocol')
+        meta['imported']=VERIFIED
     meta['identity']=object_sha256(meta)
     root.mkdir(exist_ok=True)
     check(not (root/'COMPLETE.json').exists(),'Finished run')
@@ -80,19 +88,34 @@ def experiment(root,source):
         # No truth in filter. Non-boundary rows stay exactly unchanged by policy.
         valid=(abs(base[:,2:4]-layer.logit(p.tau[2:4]))<=1.25).any(1)
         select=np.flatnonzero(valid);coverage[split]=len(select);chunks=[]
-        order=[ids[names[i]] for i in select]; selected=[names[i] for i in select]
+        order=[ids[k] for k in names]; selected=[names[i] for i in select]
         log(root,'scope',split=split,n=len(names),selected=len(select))
         for start in range(0,len(select),CHUNK):
             stop=min(start+CHUNK,len(select));fname=split+str(start)+'.npz';out=root/fname
+            if previous and fname in VERIFIED:
+                old=previous/fname
+                check(read(previous/(fname+'.json'))==dict(sha=VERIFIED[fname],identity=PRIOR) and
+                      sha(old)==VERIFIED[fname],'Imported block changed')
+                with np.load(old,allow_pickle=False) as saved:
+                    check(np.array_equal(saved['idx'],select[start:stop]) and np.isfinite(saved['z']).all(),'Old block order')
+                    chunks.append((saved['z'],saved['iou_fraction']))
+                log(root,'imported',split=split,n=stop,file=fname)
+                continue
             if not (root/(fname+'.json')).exists():
                 values=[];overlap=[];pos=start
-                for batch in loader.order(order[start:stop]):
-                    n=check_batch_names([batch],selected,pos);idx=select[pos:pos+n]
+                lo=(int(select[start])//30)*30;hi=(int(select[stop-1])//30+1)*30
+                for batch in loader.order(order[lo:hi]):
+                    width=check_batch_names([batch],names,lo);idx=np.arange(lo,lo+width);lo+=width
+                    mask=valid[idx]&(idx>=select[start])&(idx<=select[stop-1])
+                    if not mask.any(): continue
                     check(np.array_equal(y[idx],truth(batch).cpu().numpy()),'Wrong row')
                     rgb=batch['image'].cuda(non_blocking=True)
                     raw,_,native=parent.encode(p,rgb);q=maps['real'](raw).sigmoid();del raw
                     other,_,mirror=parent.encode(p,rgb.flip(-1));q=.75*q+.25*maps['real'](other).sigmoid().flip(2);del other
-                    check(np.array_equal(z[idx],native.cpu().numpy()) and np.array_equal(flip[idx],mirror.cpu().numpy()),'Base replay')
+                    check(np.array_equal(z[idx],native.cpu().numpy()) and np.array_equal(flip[idx],mirror.cpu().numpy()),
+                          'Base replay original order at '+str(idx[0]))
+                    n=int(mask.sum());check(np.array_equal(idx[mask],select[pos:pos+n]),'Selection order')
+                    keep=torch.as_tensor(mask,device=rgb.device);rgb=rgb[keep];q=q[keep]
                     blur=F.interpolate(F.avg_pool2d(rgb,24,24,ceil_mode=True),size=rgb.shape[-2:],mode='bilinear',align_corners=False)
                     out_batch=[]; same=[]
                     for sign in (-1,1):
@@ -129,4 +152,5 @@ def experiment(root,source):
 if __name__=='__main__':
     ap=argparse.ArgumentParser();ap.add_argument('--root',type=Path,required=True)
     ap.add_argument('--source',type=Path,default=Path('../ci29_ci32ground01'))
+    ap.add_argument('--previous',type=Path)
     experiment(**vars(ap.parse_args()))
