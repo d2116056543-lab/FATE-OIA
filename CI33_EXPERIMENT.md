@@ -321,3 +321,86 @@ The first four commands use the named archive layout and exact recorded checkpoi
 python -B $cfsStage/ci33_cfs_trial.py --root $data/ci29_ci33cfs01
 python -B scripts/ci33_cfs_verify.py --data $data
 ```
+
+## CF-DAW, projection attribution and action count
+
+The DAW trial is six separate training controls, not a deployment ensemble. It reuses the four-epoch pilot order, initialization, 11,646 RGB fit images and holdouts (3,124 and 1,312). The original head hash is checked exactly. Starting at update 390, the static anchor (weight .15) only updates the base action queries. The signed single-coordinate term (weight .25, temperature 2) updates role and conditioning maps only, with class-balanced centering. It is not present at inference. The per-action interventions hold the other three unary coordinates fixed. Signed messages, historical thresholds, and the .75/.25 reflected views stay fixed. Results are action/reason macro F1 and TP changes at the reference per-class positive counts.
+
+|Arm|3,124|TP|1,312|TP|
+|---|---|---|---|---|
+|Original|.754111/.508493|0/0|.737526/.482197|0/0|
+|Static anchor only|.756921/.505025|+14/-9|.737647/.476615|+1/0|
+|Wrong owner|.752408/.503770|-6/-6|.735383/.479829|-5/0|
+|Without centering|.750873/.497567|-13/-15|.737803/.480615|-1/+1|
+|Lateral auxiliary only|.751205/.500763|-14/-10|.736654/.476564|-4/-3|
+|DAW (primary)|.751317/.503892|-6/0|.738471/.482985|+1/-4|
+
+The primary failed. The remote foreground transport was lost; original exit status is unknown. The finished journal, weights, prediction SHA-256 `1a1e1a8e24c12223327b7f9cd06a29b37da5db37c1c0f2ddf96816b036f955cb` and endpoint computations were checked separately. Never score a `.part` file.
+
+`ci33_reversal.py` uses crossed inputs for diagnosis only. Restoring the original forward/stop inputs in the anchor head changed the post-projection reason score by +.000296/-.000241. Restoring only the old lateral proposals changed final reason scores by -.001010/+.002838. Neither explains both splits. Average over the two orders of changing class-specific rankings and predicted counts: ranking explains -.003327/-.003495 of the -.003468/-.005582 total reason gap. The anchor nevertheless reduced the number of wrong reason bits by 26/1. A change in within-image ordering is not a reliable proxy for same-class ordering across images. Zero-sum partial derivatives in message coordinates also do not guarantee that an update to logits or shared parameters preserves the total message.
+
+Separate no-fit control: replace longitudinal count probabilities conditional on lateral assignments but retain the dynamic choice between states 10 and 01. There were 155/66 rows with forward and stop both true or both false. Do not impose mutual exclusion. The primary scored .754092/.508663 and .737878/.482234; matched TP 0/+1 and -1/-1. The batch-5 calibration replay is diagnostic only. Use batch 30 and same-device energies, shifts, moments and view outputs together for scoring.
+
+```powershell
+python -B $dawStage/ci33_daw_trial.py --root $data/ci29_ci33daw01 --smoke
+python -B $dawStage/ci33_daw_trial.py --root $data/ci29_ci33daw01
+python -B scripts/ci33_daw_verify.py --data $data --root $data/ci29_ci33daw01
+python -B scripts/ci33_reversal.py --data $data
+python -B scripts/ci33_count_native.py --data $data --root $data/ci33_count02
+python -B scripts/ci33_count_verify.py --data $data --root $data/ci33_count02
+```
+
+## Lateral pivot and protected adaptation
+
+`ci33_pivot_rgb.py` re-reads all 4,436 holdout images using the frozen pilot. For each of four possible longitudinal assignments, renormalize the lateral states after a change to the two lateral unary energies, preserving the original probability of each longitudinal assignment. This is not independent threshold gating. Changing only the query and removing the radial component (primary) changed 1.59/1.55 of 96 cells on average, scoring .753828/.507538 and .737326/.482698, with -1/-1 action TP. The alternative with a bias-free normalized origin scored .754198/.507514 and .736099/.482698 (0/-1). The static query lost 10/2 action TP and the wrong-side query lost 1/5. No radial flip occurred. These are inference interventions; they do not answer whether training can learn a better conditional direction.
+
+The Orbit pilot freezes the original head and learns 512 query and 1,536 allocation parameters in one pass over 11,646 images (389 steps, batch 30, seed 334121, AdamW decay .03, peak .01/.00025, 20-step warm-up, cosine to 10%). Each action update is a tangential shift with a predicate-conditioned gain. The reason read compares the current reason with the same-side action read. The forward allocator normalizes four signed message masses. Allocation loss does not update the action adapter. Only two lateral actions and 12 lateral reasons can change. Comparing same-reason pairs across prefixes within the same action stratum uses labels in fitting only; unreported is not treated as physical absence. Controls share the frozen pass, never combine predictions. One still needs the reference query read to preserve the front joint, so this is not a zero-cost change. Neither this pilot nor the earlier development results constitute independent blind evaluation.
+
+```powershell
+python -B scripts/ci33_pivot_rgb.py --data $data --root $data/ci33_pivot01
+python -B scripts/ci33_pivot_verify.py --data $data --root $data/ci33_pivot01
+python -B scripts/ci33_orbit_trial.py --data $data --root $data/ci33_orbit01 --smoke
+python -B scripts/ci33_orbit_trial.py --data $data --root $data/ci33_orbit01
+python -B scripts/ci33_orbit_verify.py --data $data --root $data/ci33_orbit01
+python -B scripts/ci33_target_gap.py --data $data
+```
+
+All audit commands expect their named external archives, source snapshots, and training bookkeeping. A new run uses a fresh directory. The `--resume` path is for a matching incomplete checkpoint only. `ci33_target_gap.py` gives arithmetic lower bounds, not achievable improvements: for the late mean at fixed per-class positive counts, at least seven beneficial TP-for-FP swaps without collateral errors would be needed to reach .76. In isolation the four actions would require 14, 12, 7 and 8 swaps respectively.
+
+### Orbit v1 rejection and anchored replay
+
+The v1 command above is preserved for reproducibility and **fails the independent reason check by design on this archive**. The journal finished (389 steps and 3,124/1,312 holdouts), but `mix(r+dx)` used two different corrections inside the probability mixture. Deployment instead computes one adjustment per anchor and applies it to both aligned logits. This matters because a 75:25 mix is not reflection equivariant. Do not change the tolerance or pass v1 off as verified. The archived reason logits scored .504026/.478143, versus .503813/.478627 when applying the same learned updates to the canonical pre-allocation logits. The latter is post-hoc inference, not a corrected fit. The action read was reproducible to < 8e-7 and scored .753992/.735719 versus .754111/.737526, -1/-1 matched action TP and 24/45, 7/21 corrected/harmed. Average replacements were 17.28/17.50 out of 96. At fixed class counts, the reported lateral stratum gained 4/1 TP; the unreported stratum lost 5/2. Reporting status is for audit only, not inference.
+
+Use `ci33_orbit_mirror.py` for the discrepancy report, `ci33_orbit_anchor_trial.py` for the corrected fit and `ci33_orbit_anchor_verify.py` for paired acceptance. The original scripts are not edited to change past results. The repeat requires identical action parameters, a real change in the four reason adapters, independently reproduced old AND new logits, and the original gates. This is a correction audit; action gradients are isolated, so it cannot by itself qualify a new action model. During the same RGB pass, separately accumulate fold-specific prototype sufficient statistics. They do not participate in Orbit training or inference.
+
+```powershell
+python -B scripts/ci33_orbit_mirror.py --data $data --root $data/ci33_orbit01
+python -B scripts/ci33_orbit_anchor_trial.py --data $data --root $data/ci33_orbit02 --smoke
+python -B scripts/ci33_orbit_anchor_trial.py --data $data --root $data/ci33_orbit02
+python -B scripts/ci33_orbit_anchor_verify.py --data $data --root $data/ci33_orbit02
+```
+
+### Competing claims on fixed addresses
+
+`ci33_claim_rgb.py` reads original RGB and retains scalar statistics only. The action read compares the relative local densities of supporting and contrasting queries at each of 96 addresses. The reason read measures its own, sibling and action shares at 48 addresses. Compute weighted masses and covariances with the patch scores. The position sham alters only the covariance assignment, not the weighted mass. A second control deranges semantic membership with identical family sizes. Do not confuse this with the earlier continuous key-value covariance. Prefix folds hold out only the additional probes, not the parent.
+
+On 11,646 fitting images (6,987 prefixes), median overlap was .07015/.10970/.00904/.02715. Median covariance variance remaining after regressing on parent score and four moments: .82316/.89842 for action/reason. Real role AP was .846629/.551344 versus .846548/.551936 for scrambled patches, .846650/.551605 for wrong roles and .846609/.552520 for the original. The reason AP and pair concordance failed the position control, so do not transfer to the development split. The real input mirror check on both anchors reproduced canonical pre-allocation scores to 3.56e-15 after the correction.
+
+```powershell
+python -B scripts/ci33_claim_rgb.py --data $data --root $data/ci33_claim01
+python -B scripts/ci33_claim_screen.py --data $data --root $data/ci33_claim01
+python -B scripts/ci33_mirror_check.py --data $data --root $data/ci33_claim01
+python -B scripts/ci33_gate_audit.py --data $data --output $data/ci33_gate_audit01.json
+```
+
+### Spatially separate prototype test
+
+Reuse the same 21 supervised predicates, not the redundant 32-slot design. Fit fold-excluded streaming spherical centers using reported positives, owner-action-conditioned references, all unreported references, and prefix-shuffled labels. An action-conditioned reference is NOT a verified physical negative. Per class use at most four centers with at least 25 positive images per nominal center, sharing lateral mirror pairs. Four unsupervised action modes condition the scalar read of 21 separate predicate supports. This is not the earlier learned prototype gate. A per-patch log-sum-exp difference (inverse temperature 8) is averaged with the old reason attention, not a probability of physical presence. The four scene memberships sum to one, so a fifth unconditional coefficient per reason would be redundant. Fit 252 action and 60 reason coefficients with a fixed scalar diagnostic step, not a full joint training run. Lateral supervision cannot overwrite the longitudinal projection. Compare random labels, ordinary negatives, 48 outside cells, pooled means, swapped regimes and no regime. The same parent saw the fitting set. The pilot is a rejection screen, not paper accuracy.
+
+Separate intervention: raise only low total lateral support mass from `m` to `sqrt(m)` below one, with fixed within-triplet ratios. Replay address-only, score-only, norm-matched opposite-side and removal controls. The thresholds and final reciprocal evidence are not altered by hand. Compare each model to its own unmodified predictions, never an ensemble.
+
+```powershell
+python -B scripts/ci33_proto_rgb.py --data $data --root $data/ci33_proto01 --smoke
+python -B scripts/ci33_proto_rgb.py --data $data --root $data/ci33_proto01
+python -B scripts/ci33_proto_screen.py --data $data --root $data/ci33_proto01
+```
