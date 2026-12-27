@@ -138,3 +138,186 @@ python -B scripts/ci33_vspace_verify.py --data $data
 python -B scripts/ci33_readout_audit.py --data $data
 python -B scripts/ci33_readout_path.py --data $data
 ```
+
+## Which predicate pathway can change a decision?
+
+The fixed epoch-12 witness was replayed from all 4,572 RGB images on a second GPU. The maximum view logit difference was .0430384 and 0 of 114,300 decoded bits differed. The same-action support AP rose from .410881 to .434693 and restriction AP from .684511 to .697422 after the local term. Turning on just the lateral local part of the terminal message corrected 9 and hurt 11 action bits. On matched, opposite-label, different-prefix boundary pairs the local increment ranked the allowed frame higher .3740/.6480 of the time for left (unreported/reported), .3767/.5490 for right. Predicted instead of annotated groups gave .4810/.5056 and .4702/.4308. No group labels enter deployment.
+
+| Query input / terminal lateral message | Act macro | Exp macro | Action corrections / harms vs live |
+| --- | ---: | ---: | ---: |
+| live / complete | .758152 | .498450 | 0 / 0 |
+| live / global only | .758381 | .498450 | 11 / 9 |
+| fixed / complete | .757810 | .497042 | 201 / 254 |
+| fixed / global only | .758666 | .497042 | 209 / 254 |
+
+At the same cutoffs, even a label-assisted, bitwise switch of just the lateral terminal component reaches at most .759182. The analogous query switch has an oracle ceiling of .773247, or .767469 at the original class volumes; 3,211 of 3,412 action errors remain wrong under both queries. These are diagnostic upper bounds, **not reported model scores**. The fixed query still sees image-dependent keys and the scorer still sees real predicates. The development split was used to select epoch 12.
+
+The JEC screen retrains eight independent four-epoch heads, with 389 global warm-up steps followed by 1,167 joint steps. No predictions are pooled. The six pair terms add 512 zero-initialized parameters over the original head; the coarse field already models 16 states. `joint` is compared with wrong-pair `sham`; the annotation-selective training variant `select` is compared with an equal-coverage shifted mask `permuted`. The gradient projection protects only shared key/value, position and reason-query gradients, not AdamW's complete update. `ci33_jec_verify.py` defines the screening gates and checks the replay against independent marginalization. This is not evidence that changing the calibration thresholds helps.
+
+The frozen lift probe instead subtracts a zero-condition query score from the live score, aligns the **difference** between the two existing views, and adds the symmetric part to the native zero-condition score before top-96. Controls align the whole score, displace the differential by eight cells, or replace the aligned action identity. A separate diagnostic learns on 1,312 calibration images only and assesses if address features can recognize useful switches on the 3,124 prefix-disjoint images. An action-wise switch of previously marginalized scores is a diagnostic, not a coherent 16-state prediction.
+
+```powershell
+python -B scripts/ci33_boundary_pairs.py --data $data
+python -B scripts/ci33_jec_reference.py --data $data --root $referenceRoot
+python -B scripts/ci33_switchroom.py --data $data --full
+python -B scripts/ci33_jec_trial.py --root $jecRoot --smoke
+python -B scripts/ci33_jec_trial.py --root $jecRoot
+python -B scripts/ci33_jec_verify.py --data $data --name ci29_ci33jec01
+python -B scripts/ci33_lift_rgb.py --data $data --root $liftRoot --smoke
+python -B scripts/ci33_lift_rgb.py --data $data --root $liftRoot
+python -B scripts/ci33_lift_verify.py --data $data --root $liftRoot
+```
+
+Use `$referenceRoot` = `$data/ci33_jec_reference01` for the full switch audit. The training host expects its staged scripts in a subdirectory of its data tree. Local pilot diagnostics require the verified local RGB mirror, `ci33_ground01`, `ci33_mid01/pilot_head.pth` and the original manifests. The lift verifier pins the archived run identity; a distinct independent run needs a separately reviewed identity.
+
+### Results on the 3,124-image screening set
+
+All eight heads completed 1,556 updates, the source-checked verifier replayed all views and none passed. The original and intervention weights are independent, with shared frozen image extraction. Two primary comparisons were registered before evaluation. The last column is the change at the original per-class predicted volume, not a deployed threshold.
+
+| Variant | Action macro | Reason macro | Matched TP action / reason |
+| --- | ---: | ---: | ---: |
+| Original | .754111 | .505474 | 0 / 0 |
+| Pair energy only | .756506 | .500432 | +5 / -7 |
+| Pair + aligned | .752973 | .504545 | -7 / -14 |
+| Sham pairs | .753209 | .499342 | -3 / -3 |
+| Projection only | .755734 | .496617 | +1 / -10 |
+| Joint | .751984 | .500320 | -5 / -18 |
+| Select | .755221 | .499961 | +1 / -18 |
+| Permuted selection | .757567 | .500566 | +17 / -12 |
+| Aligned query lift, frozen | .752255 | .506009 | -13 / -1 |
+| Aligned whole score, frozen | .752210 | .507410 | -13 / +4 |
+
+Compared to their respective shams, `joint` and `select` had -2 and -16 action TP (one-sided prefix swap p=.5983 and .9352). Against the same weights with mean pair energy, both had zero extra matched action TP. Across active epochs the joint shared-gradient conflict rates were .5733/.5758/.6221, but relative correction norms averaged .0257/.0371/.0377. The 21-positive raw reason index 12 accounted for -.003401 of the pair-only reason macro difference of -.005042. This is not a claim that the remaining effects vanish.
+
+`ci33_common_errors.py` retains the exact live terminal message while replacing the pre-message actions. Of 3,211 development errors shared by both queries, the coarse action was right in 273 and also wrong in 2,938. Both queries were right on 428 coarse errors. Corresponding pilot numbers are 270/1,957/349. The direction of a query switch is not portable: 14 FN and 84 FP can be corrected by a fixed query in the pilot, vs 126 FN and 75 FP in development. The populations and weights differ, so this is not an isolated epoch effect.
+
+### Does a signed spatial field provide new information?
+
+Use `ci33_sbef_rgb.py` on the four-epoch parent, not a new trained network. The field multiplies each of the 21 query affinities after sigmoid by the per-patch reason projection. For each action compute two role envelopes, two within-cell contrasts and a product, then extract the action-weighted and mean cell-maximum summaries. Compare to unsigned, within-cell correspondence shuffling, response location shuffling, product removal, centered envelopes and within-score-bin permutation. Constants differ across group sizes, so nonzero product alone is not evidence of a semantic collision. The two separate query tests use the training label prior or the original query bias. The streamed spatial-mean probes are fit only on 1,312 calibration images and cannot bound encoder information. Ground-truth strata and matched volumes are evaluation aids only.
+
+```powershell
+python -B scripts/ci33_common_errors.py --data $data
+python -B scripts/ci33_sbef_rgb.py --data $data --root $fieldRoot --smoke
+python -B scripts/ci33_sbef_rgb.py --data $data --root $fieldRoot
+python -B scripts/ci33_sbef_verify.py --data $data --root $fieldRoot
+python -B -m unittest discover -s scripts -p 'test_ci33*.py'
+```
+
+Run with `scripts` and the checkout on `PYTHONPATH`. The archived calibration and pilot lifts must be under `ci33_lift01`. Do not infer natural-language label order from `configs/bdd_oia_reason_names_external.yaml`: it is an older display-only file. In the actual training labels 114 of the 115 positives at zero-based reason index 12 co-occur with the **right** action. `ci33_witness.OWNER` assigns it to the right action. The verifier publishes the training co-occurrence matrix without inferring exact names.
+
+The signed-field pilot (`d288a2f8`) completed 1,312 calibration and 3,124 evaluation images. Both view outputs matched exactly before the intervention. The original scored .754111/.505474, score-only .755001/.505605 and signed .754492/.505662. At original per-class volumes their TP changes were 0/0, -3/-3 and -3/-2. Signed vs unsigned, within-cell mismatch and matched-bin permutation gave -9, -1 and +8 action TP (one-sided prefix p=.899, .669 and .217). Signed corrected 150 and harmed 189 on positions where both queries had agreed. Prior-only queries dropped to .750628/.490744 and bias-only to .744226/.446807. No arm qualified. Preserve image-conditioned predicate queries, not the proposed pooled field. The unsigned comparator changes both grouping and reduction, not only sign.
+
+### Same checkpoint, additional visual depths
+
+`ci33_depth_rgb.py` hooks blocks 5 and 10 without extra backbone passes. At original predicate addresses, read `(X5+X10)/2 - (.25 X3 + .45 X7 + .30 X12)` for actions. At action addresses read the same residual for each associated reason. This is an interpolation contrast, not an orthogonal decomposition. Compare wrong ownership, an eight-cell horizontal shift, own addresses, original interpolants, direct mid-depth values, CLS and scene means. Center each 384-D ridge probe over the 1,312-image calibration partition only. Save logits and predictions, not backbone embeddings. The frozen pilot is not a new deployment checkpoint.
+
+```powershell
+python -B scripts/ci33_depth_rgb.py --data $data --root $depthRoot --smoke
+python -B scripts/ci33_depth_rgb.py --data $data --root $depthRoot
+python -B scripts/ci33_depth_verify.py --data $data --root $depthRoot
+```
+
+## Reference checkpoint and signed role conservation
+
+The full RGB run (`ci33_full.py`) trained fresh task weights on all 16,082 images, batch 30, 537 updates per epoch. The public encoder was frozen, not randomly initialized. The schedule follows the four-epoch cosine run and then uses 0.000075. Task weight averaging starts at epoch two; inference evaluates one state, not a prediction ensemble. Maximum 12 epochs, patience five. The development test (4,572 images) was evaluated each epoch. Among checkpoints clearing the reason floor, rank action macro first and reason macro second. Epoch 12 won after 6,444 updates. **This procedure cannot estimate blind-test generalization.**
+
+Use the 21 supervised reason identities, 15 supportive and six restrictive. The action queries use image-conditioned predicate evidence to select 96 visual positions; each reason reads 48. Addresses vary, not the budget. The first nine reasons retain longitudinal projection. The remaining twelve form four triplets: left and right, each with separate support and restriction. For every triplet, rescale proposed evidence `softplus(t)` by `sum(abs(w)*softplus(r))/sum(abs(w)*softplus(t))` before the inverse softplus. Original and proposed logits are `r` and `t`. The rescaling preserves each role's total action message, so it **cannot** improve action on its own. It does not assert spatial localization from image-level labels.
+
+| Development test, same archived epoch 12 | Act macro | Exp macro | Action fixes / harms | Reason fixes / harms |
+| --- | ---: | ---: | ---: | ---: |
+| Original signed head | .758152 | .498450 | 0 / 0 | 0 / 0 |
+| Direct lateral change | .757974 | .499636 | 1 / 5 | 169 / 99 |
+| Within-role conservation | .758152 | .500419 | 0 / 0 | 84 / 78 |
+
+The last row is a post-training readout using fixed coefficients estimated on the training side. It was designed after the direct intervention, not jointly trained from scratch. Single-file checkpoint SHA-256 `6db412e565ef5e71a05e72f29041ae7eadae61c84f544e74b380b2b817444e15`. Its saved fresh RGB replay matched the algebraic replay at all 114,300 decisions across 3,914 filename prefixes. At unchanged per-label positive volumes the gain was 0 action and 3 reason TP. The paired prefix interval for the reason macro change includes zero; reason mAP fell from .500206 to .497787. A single rare class accounted for much of the change. **Neither a .76 action result nor a broad significant explanation gain.**
+
+Run from the repository with the package root and `scripts` on `PYTHONPATH`. The examples use Windows PowerShell. Set `$data` to the verified archive root and `$stage` to a directory containing only the pinned scripts for that run. Historical manifests hash every `.py` in a training stage; running a trial directly from a different checkout or changing line endings changes its identity. Use fresh outputs for training and replay, or skip generation for existing archives. The proof scripts require the original labels, public weights and historical comparisons; no example downloads restricted data or writes to the baseline.
+
+```powershell
+python -B $stage/ci33_full.py --root $data/ci29_ci33full01
+python -B scripts/ci33_full_verify.py --data $data
+python -B scripts/ci33_bpe_transfer.py --data $data --root $data/ci33_bpe_transfer01
+python -B scripts/ci33_bpe_transfer_verify.py --data $data --root $data/ci33_bpe_transfer01
+python -B scripts/ci33_mass.py --data $data --output $data/ci33_mass01.json
+python -B scripts/ci33_mass_replay.py --data $data --root $data/ci33_mass_replay01
+python -B scripts/ci33_mass_verify.py --data $data --root $data/ci33_mass_replay01
+```
+
+`ci33_mass_image.py` performs the one-checkpoint forward pass. Verify the `ci29_ci33bpe01` calibration receipt, `ci29_ci33steer01` control, `ci33_local_rgb.json` image mapping, scan hashes and pilot records first. The release contains source and aggregate results, not images, keys, run archives or checkpoints.
+
+## Frozen native-pixel controls
+
+Matched training-side partitions only: 11,646 fit, 3,124 held out, 1,312 calibration. These partitions are reused and are not the formal test. The mass parent scores .754111/.508493 and .737526/.482197. Small local crops (`ci33_fovea_trial.py`) obtained .754206/.507788 and .734005/.482276. The larger contiguous window (`ci33_ndr_trial.py`) obtained .752764/.500212 and .736602/.478086. Adding predicates changed the large crop on 2,469 and 1,066 images compared with action-only selection, yet fixed-volume TP shifts were -7/-10 and 0/+4 vs the parent. On action positions where the original field, static and dynamic predictions agreed, the large crop fixed 22/9 and harmed 29/15. The no-K/V diagnostic lost 114 and 39 action TP. Do not interpret changing addresses as improved evidence value.
+
+```powershell
+python -B $foveaStage/ci33_fovea_trial.py --root $data/ci29_ci33fovea01
+python -B scripts/ci33_fovea_verify.py --data $data --root $data/ci29_ci33fovea01
+python -B scripts/ci33_fidelity_common.py --data $data --root $data/ci29_ci33fovea01
+python -B $ndrStage/ci33_ndr_trial.py --root $data/ci29_ci33ndr01
+python -B scripts/ci33_ndr_verify.py --data $data --root $data/ci29_ci33ndr01
+python -B scripts/ci33_fidelity_common.py --data $data --root $data/ci29_ci33ndr01 --ndr
+```
+
+## Signed conditional direction screen
+
+`ci33_role_pressure.py` measures a terminal derivative, not a parameter gradient. On reported lateral negatives, adding the reason messages retained .896 and .899 of the absolute BCE logit derivative mass. This contradicts an order-of-magnitude starvation assumption at that endpoint. On unreported lateral positives the messages fixed 0/0 and harmed 44/13 decisions. An absent report is not a verified absent object.
+
+The risk trial compares seven independent 1,108,777-parameter heads in a shared frozen RGB forward pass. No backbone features are saved. Four epochs of 389 updates each, AdamW peak .00075, weight decay .03, batch 30, 8% warm-up and cosine decay. Epoch one is identical for all heads. Stage two starts at update 390. `original` is the historical training loss. `write` uses the deployed decision with the final reason-to-action gradient stopped. `net` and `role` test worst BCE over net and separate support/restriction endpoints. `direction` adds a 128-D cosine BCE with scale 6 and weight .25, conditioned on reporting and role priors from the fit set only. Extra role loss has weight .5 and requires at least 20 examples of each sign. The auxiliary condition is detached, but K/V remains shared. Controls use marginal priors (`unstrat`) or labels permuted within action/target buckets with paired mirrors (`permuted`). No report labels enter deployed inference.
+
+The fixed primary is `direction`, not the best of seven. `ci33_risk.PLAN` defines the promotion rule. Outputs are scored separately, with unmodified historical cutoffs. `ci33_risk_verify.py` checks training coverage, weight identities, source, gradient probes, mirrored readout, fixed-volume TP, prefix sign swaps, common-error correction and control comparisons. The additional quota ledger is an analysis of each head's own output and own terminal messages; accounting by annotation must never be used at inference.
+
+```powershell
+python -B scripts/ci33_role_pressure.py --data $data
+python -B $riskStage/ci33_risk_trial.py --root $data/ci29_ci33risk01 --smoke
+python -B $riskStage/ci33_risk_trial.py --root $data/ci29_ci33risk01
+python -B scripts/ci33_risk_verify.py --data $data --root $data/ci29_ci33risk01
+python -B -m unittest discover -s scripts -p 'test_ci33*.py'
+```
+
+### Outcomes and failure controls
+
+The signed direction primary reached .755463/.500528 and .735894/.477011 (action/reason macro F1). Equal-volume action/reason TP shifts were +13/-5 and -6/-10. Neither this nor a refit in the tangent of the conservation constraint qualified. Tangent refitting of the direction head gave .505621/.476707 reason macro F1. Removing only the dynamic query from the original lost 11/5 lateral TP at matched volume, versus 1/1 for the direction head. Incorrect predicate ownership also changes non-query paths and is not an address ablation.
+
+The 50,368-parameter geometry auxiliary branch in `ci33_geo_trial.py` reached .753130/.508493 and .736727/.482197. All 8,872 lateral corrections were positive; 97.65%/97.60% of their mean square was a common offset. Centering the changes left only 4/4 and 3/2 corrections/harms. Shuffling coordinates did not flip a bit. The remote terminal disconnected, but the on-disk step 1556, weights, logs and predictions were verified independently. The original process exit status was not recovered.
+
+```powershell
+python -B scripts/ci33_geo_preflight.py --data $data
+python -B $tangentStage/ci33_tangent_trial.py --root $data/ci29_ci33tangent01
+python -B scripts/ci33_tangent_verify.py --data $data --root $data/ci29_ci33tangent01
+python -B $geoStage/ci33_geo_trial.py --root $data/ci29_ci33geo01
+python -B scripts/ci33_geo_verify.py --data $data --root $data/ci29_ci33geo01
+python -B scripts/ci33_geo_bias.py --data $data
+```
+
+## Single-file late mean and independent replay
+
+`ci33_phase_rgb.py` reconstructs epochs 5-12 from one run's stored cumulative means using `(11*avg12.double()-3*avg04.double())/8`, then casts back to the stored dtype. This is parameter averaging, not a prediction ensemble or a new from-scratch run. Stored means have finite-precision rounding. All variants use the same frozen backbone, mirror weight .25 and historical thresholds. Individual scores on the repeatedly used 4,572-image development set:
+
+|Parameters using late mean|Action macro F1|Reason macro F1|Matched TP difference A/R|
+|---|---:|---:|---:|
+|None (mass)|.758152|.500419|0/0|
+|Query only (primary)|.758226|.500329|-1/0|
+|Scorer only|.757943|.499783|+3/-2|
+|Query and scorer|.757566|.499642|+4/-6|
+|Whole task head (exploratory)|.758727|.499857|+6/+3|
+
+The last arm corrected/harmed 206/186 action and 325/462 reason decisions. Its action fixed-volume TP one-sided prefix sign-swap p was .34037. The single checkpoint (SHA-256 `c31afd345c01824abcf056d75002d1b975615be6ad9a34dddaa72ec1c1a007e1`) reproduced all 114,300 prediction bits across 3,914 prefixes. Maximum absolute logit error was 1.022e-14. The .76 target was not met. Do not describe this as an independent test or a joint improvement.
+
+```powershell
+python -B scripts/ci33_phase_rgb.py --data $data --root $data/ci33_phase01
+python -B scripts/ci33_phase_verify.py --data $data --root $data/ci33_phase01
+python -B scripts/ci33_phase_image.py --data $data --root $data/ci33_phase_replay01
+python -B scripts/ci33_phase_replay_verify.py --data $data --root $data/ci33_phase_replay01
+python -B scripts/ci33_phase_image.py --checkpoint $data/ci33_phase_replay01/ci33_late.pth $image
+```
+
+The first four commands use the named archive layout and exact recorded checkpoint bytes. Export uses a fresh output directory. Only the last command is needed for inference from a single packed checkpoint. The package is external to Git, and the historical signed-mass checkpoint is preserved separately.
+
+## Frozen action-isolated query diagnostic
+
+`ci33_cfs_trial.py` reads 3,124 and 1,312 training-side RGB images with the frozen original head. It checks the original outputs and the previous static route exactly, then measures each action by changing only its energy coordinate while preserving predicate messages. The maximum discrepancy between explicit enumeration and the binary log-odds shift identity was 9.54e-7. The live-minus-static TP differences at fixed per-class positive volume were [-3,+1,+6,+1] and [-2,+1,-1,+3]. All-column replacement gave [-1,+2,+7,+4] and [0,+1,0,+5]. Reusing the same image in multiple near-boundary pairs does not create independent observations.
+
+```powershell
+python -B $cfsStage/ci33_cfs_trial.py --root $data/ci29_ci33cfs01
+python -B scripts/ci33_cfs_verify.py --data $data
+```
