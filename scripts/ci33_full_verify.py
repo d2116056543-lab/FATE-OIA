@@ -174,7 +174,7 @@ def verify(root,inputs):
         d=read(root/fn)
         check(d['max_error']<1e-5 and all(0<d[k]<float('inf') for k in
               ('action_from_witness','interaction','bridge','action_query','witness_query','contrast_a','contrast_r')), 'Gradient path')
-    curve=timeline(root,inputs); tau=np.asarray(m['tau'])
+    curve=timeline(root,inputs,e); tau=np.asarray(m['tau'])
     with np.load(root/'replay.npz',allow_pickle=False) as a,np.load(root/(key+'.npz'),allow_pickle=False) as saved:
         for k in saved.files:
             np.testing.assert_array_equal(a[k],saved[k],err_msg='RGB replay: '+k)
